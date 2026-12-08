@@ -70,6 +70,15 @@ pub fn looks_like_error(line: &str) -> bool {
     err.is_match(line) && !ok.is_match(line)
 }
 
+/// Dusurulunce bayragi kaldirir; arka plan thread'lerini her donus yolunda durdurur.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Olaylari DB'ye yazan ve canli akisa ileten ortak yazici.
 struct EventWriter {
     db: Mutex<Database>,
@@ -274,6 +283,28 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
         sink: opts.on_event.clone(),
     });
     writer.emit("command", &masked_cmd.text, false);
+
+    // Heartbeat ayri thread'de: uzun snapshot'lar (buyuk klasor) sirasinda da oturum "canli" gorunur
+    let heartbeat_stop = Arc::new(AtomicBool::new(false));
+    let heartbeat = {
+        let writer = Arc::clone(&writer);
+        let stop = Arc::clone(&heartbeat_stop);
+        let sid = session_id.clone();
+        thread::spawn(move || {
+            let mut last = Instant::now();
+            while !stop.load(Ordering::SeqCst) {
+                if last.elapsed() >= HEARTBEAT_EVERY {
+                    if let Ok(db) = writer.db.lock() {
+                        let _ = db.touch_heartbeat(&sid);
+                    }
+                    last = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        })
+    };
+    // Erken donuslerde (`?`) de thread durur
+    let heartbeat_guard = StopOnDrop(Arc::clone(&heartbeat_stop));
     if opts.interactive {
         writer.emit(
             "system",
@@ -300,6 +331,7 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
         Ok(c) => c,
         Err(e) => {
             writer.emit("error", &format!("Komut baslatilamadi: {}", e), true);
+            drop(heartbeat_guard);
             finish(Some(-1), "failed", masked_cmd.count as i64)?;
             return Err(AgentFlightError::Io(e));
         }
@@ -329,8 +361,7 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
         ));
     }
 
-    // Bekleme dongusu: heartbeat, iptal ve cikis
-    let mut last_beat = Instant::now();
+    // Bekleme dongusu: iptal ve cikis
     let mut cancel_seen: Option<Instant> = None;
     let mut killed = false;
     let grace = if opts.hide_console {
@@ -355,12 +386,6 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
                 kill_tree(&mut child);
                 killed = true;
             }
-        }
-        if last_beat.elapsed() >= HEARTBEAT_EVERY {
-            if let Ok(db) = writer.db.lock() {
-                let _ = db.touch_heartbeat(&session_id);
-            }
-            last_beat = Instant::now();
         }
         thread::sleep(Duration::from_millis(100));
     };
@@ -432,6 +457,8 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
         }
     }
 
+    drop(heartbeat_guard);
+    let _ = heartbeat.join();
     finish(exit_code, status, total_masked as i64)?;
     writer.closed.store(true, Ordering::SeqCst);
 
