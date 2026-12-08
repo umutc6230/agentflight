@@ -6,9 +6,11 @@ authors.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "agentflight"
+name = "agentflight-cli"
 path = "src/main.rs"
 
 [dependencies]
 agentflight-core = { path = "../agentflight-core" }
+chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
+ctrlc = "3"

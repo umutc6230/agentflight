@@ -119,6 +119,32 @@ fn file_change_from_row(row: &Row) -> rusqlite::Result<FileChangeRecord> {
     })
 }
 
+/// Yedekler ham (maskesiz) icerik tasir: yalniz sahibi okuyabilsin.
+/// Windows'ta portable klasor kullanici profilinde oldugundan ACL miras olarak kullaniciya ozeldir.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(bytes)
+}
+
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -507,10 +533,10 @@ impl Database {
             return Ok(true);
         }
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            create_private_dir(parent)?;
         }
         let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        fs::write(&tmp, bytes)?;
+        write_private_file(&tmp, bytes)?;
         fs::rename(&tmp, &path)?;
         Ok(true)
     }
