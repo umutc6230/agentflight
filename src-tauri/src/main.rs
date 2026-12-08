@@ -1,16 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use agentflight_core::{
-    compute_line_diff, default_db_path, rollback_file_change, rollback_session,
-    run_wrapped_command, AgentProfile, BuiltinProfile, Database, DiffLine, EventRecord,
-    FileChangeRecord, RunOptions, RunResult, SessionSummary,
+    compute_line_diff, default_db_path, export_session, rollback_file_change, rollback_session,
+    run_wrapped_command, split_command_line, AgentProfile, BuiltinProfile, Database, DiffLine,
+    EventRecord, FileChangeRecord, RunOptions, RunResult, SessionSummary,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, Size, State, WebviewWindow, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Size, State, WebviewWindow,
+    WindowEvent,
+};
+use tauri_plugin_opener::OpenerExt;
 
 const COMPACT_W: f64 = 420.0;
 const COMPACT_H: f64 = 620.0;
@@ -20,6 +26,19 @@ const EXPANDED_H: f64 = 740.0;
 struct UiState {
     expanded: AtomicBool,
     pinned: AtomicBool,
+}
+
+/// Calisan ucuslarin iptal bayraklari (oturum ID -> bayrak)
+#[derive(Default)]
+struct FlightState {
+    running: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FlightFinished {
+    session_id: String,
+    result: Option<RunResult>,
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,102 +122,167 @@ fn list_profiles() -> Vec<AgentProfile> {
     BuiltinProfile::all()
 }
 
-#[tauri::command]
-fn list_sessions(limit: Option<i64>) -> Result<Vec<SessionSummary>, String> {
-    let db = Database::open(&default_db_path()).map_err(|e| e.to_string())?;
-    db.list_sessions(limit.unwrap_or(50)).map_err(|e| e.to_string())
+fn open_db() -> Result<Database, String> {
+    Database::open(&default_db_path()).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+fn list_sessions(limit: Option<i64>) -> Result<Vec<SessionSummary>, String> {
+    open_db()?
+        .list_sessions(limit.unwrap_or(50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
 fn get_session_detail(session_id: String) -> Result<SessionDetail, String> {
-    let db = Database::open(&default_db_path()).map_err(|e| e.to_string())?;
-    let sessions = db.list_sessions(200).map_err(|e| e.to_string())?;
-    let summary = sessions
-        .into_iter()
-        .find(|s| s.session.id == session_id)
-        .ok_or_else(|| format!("Oturum bulunamadi: {}", session_id))?;
-    let events = db.list_events(&session_id).map_err(|e| e.to_string())?;
-    let file_changes = db.list_file_changes(&session_id).map_err(|e| e.to_string())?;
+    let db = open_db()?;
     Ok(SessionDetail {
-        summary,
-        events,
-        file_changes,
+        summary: db.get_session_summary(&session_id).map_err(|e| e.to_string())?,
+        events: db.list_events(&session_id).map_err(|e| e.to_string())?,
+        file_changes: db.list_file_changes(&session_id).map_err(|e| e.to_string())?,
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_file_diff(change_id: i64) -> Result<Vec<DiffLine>, String> {
-    let db = Database::open(&default_db_path()).map_err(|e| e.to_string())?;
-    let change = db.get_file_change(change_id).map_err(|e| e.to_string())?;
+    let change = open_db()?
+        .get_file_change(change_id)
+        .map_err(|e| e.to_string())?;
     let before = change.before_content.as_deref().unwrap_or("");
     let after = change.after_content.as_deref().unwrap_or("");
     Ok(compute_line_diff(before, after))
 }
 
+/// Ucusu arka planda baslatir ve oturum ID'sini hemen dondurur.
+/// Olaylar `flight-event`, bitis `flight-finished` ile yayinlanir.
 #[tauri::command]
-fn start_flight(profile: String, command: String, cwd: String) -> Result<RunResult, String> {
-    let parts: Vec<String> = split_command_line(&command);
+fn start_flight(
+    app: AppHandle,
+    flights: State<'_, FlightState>,
+    profile: String,
+    command: String,
+    cwd: String,
+) -> Result<String, String> {
+    let parts = split_command_line(&command);
     if parts.is_empty() {
         return Err("Calistirilacak komut bos olamaz.".to_string());
     }
-    let db_path = default_db_path();
+    let cwd = PathBuf::from(cwd.trim());
+    if !cwd.is_dir() {
+        return Err(format!("Calisma dizini bulunamadi: {}", cwd.display()));
+    }
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
+    flights
+        .running
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(session_id.clone(), Arc::clone(&cancel));
+
+    let sink_app = app.clone();
     let opts = RunOptions {
         profile,
         command: parts,
-        cwd: PathBuf::from(cwd),
-        echo_to_stdio: false,
+        cwd,
+        hide_console: true,
+        session_id: Some(session_id.clone()),
+        cancel: Some(cancel),
+        on_event: Some(Arc::new(move |ev: &EventRecord| {
+            let _ = sink_app.emit("flight-event", ev);
+        })),
+        ..Default::default()
     };
-    run_wrapped_command(&db_path, opts).map_err(|e| e.to_string())
-}
 
-#[tauri::command]
-fn rollback_single_file(change_id: i64, force: bool) -> Result<FileChangeRecord, String> {
-    let db = Database::open(&default_db_path()).map_err(|e| e.to_string())?;
-    rollback_file_change(&db, change_id, force).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn rollback_entire_session(session_id: String, force: bool) -> Result<usize, String> {
-    let db = Database::open(&default_db_path()).map_err(|e| e.to_string())?;
-    rollback_session(&db, &session_id, force).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn delete_session(session_id: String) -> Result<(), String> {
-    let db = Database::open(&default_db_path()).map_err(|e| e.to_string())?;
-    db.delete_session(&session_id).map_err(|e| e.to_string())
-}
-
-/// Tirnaklari koruyarak komut satirini parcalar.
-fn split_command_line(input: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut quote_char = '"';
-
-    for ch in input.chars() {
-        if in_quotes {
-            if ch == quote_char {
-                in_quotes = false;
-            } else {
-                current.push(ch);
-            }
-        } else if ch == '"' || ch == '\'' {
-            in_quotes = true;
-            quote_char = ch;
-        } else if ch.is_whitespace() {
-            if !current.is_empty() {
-                args.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(ch);
+    let sid = session_id.clone();
+    std::thread::spawn(move || {
+        let outcome = run_wrapped_command(&default_db_path(), opts);
+        if let Ok(mut map) = app.state::<FlightState>().running.lock() {
+            map.remove(&sid);
         }
-    }
+        let payload = match outcome {
+            Ok(result) => FlightFinished {
+                session_id: sid,
+                result: Some(result),
+                error: None,
+            },
+            Err(e) => FlightFinished {
+                session_id: sid,
+                result: None,
+                error: Some(e.to_string()),
+            },
+        };
+        let _ = app.emit("flight-finished", payload);
+    });
 
-    if !current.is_empty() {
-        args.push(current);
+    Ok(session_id)
+}
+
+#[tauri::command]
+fn stop_flight(flights: State<'_, FlightState>, session_id: String) -> Result<bool, String> {
+    let map = flights.running.lock().map_err(|e| e.to_string())?;
+    match map.get(&session_id) {
+        Some(flag) => {
+            flag.store(true, Ordering::SeqCst);
+            Ok(true)
+        }
+        None => Ok(false),
     }
-    args
+}
+
+#[tauri::command]
+fn running_flights(flights: State<'_, FlightState>) -> Result<Vec<String>, String> {
+    Ok(flights
+        .running
+        .lock()
+        .map_err(|e| e.to_string())?
+        .keys()
+        .cloned()
+        .collect())
+}
+
+#[tauri::command(async)]
+fn rollback_single_file(change_id: i64, force: bool) -> Result<FileChangeRecord, String> {
+    rollback_file_change(&open_db()?, change_id, force).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn rollback_entire_session(session_id: String, force: bool) -> Result<usize, String> {
+    rollback_session(&open_db()?, &session_id, force).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn delete_session(flights: State<'_, FlightState>, session_id: String) -> Result<(), String> {
+    if flights
+        .running
+        .lock()
+        .map_err(|e| e.to_string())?
+        .contains_key(&session_id)
+    {
+        return Err("Calisan bir ucus silinemez; once durdurun.".to_string());
+    }
+    open_db()?
+        .delete_session(&session_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Oturumu `data/exports` altina yazar ve dosyayi Gezgin'de gosterir.
+#[tauri::command(async)]
+fn export_session_file(app: AppHandle, session_id: String, format: String) -> Result<String, String> {
+    let db_path = default_db_path();
+    let db = Database::open(&db_path).map_err(|e| e.to_string())?;
+    let text = export_session(&db, &session_id, &format).map_err(|e| e.to_string())?;
+    let ext = if format.eq_ignore_ascii_case("json") { "json" } else { "md" };
+    let dir = db_path
+        .parent()
+        .map(|p| p.join("exports"))
+        .unwrap_or_else(|| PathBuf::from("exports"));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let short: String = session_id.chars().take(8).collect();
+    let path = dir.join(format!("agentflight-{short}.{ext}"));
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    let _ = app.opener().reveal_item_in_dir(&path);
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn main() {
@@ -207,6 +291,7 @@ fn main() {
             expanded: AtomicBool::new(false),
             pinned: AtomicBool::new(false),
         })
+        .manage(FlightState::default())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             // Ilk acilista sag-alt koseye yerlestir
@@ -276,9 +361,12 @@ fn main() {
             get_session_detail,
             get_file_diff,
             start_flight,
+            stop_flight,
+            running_flights,
             rollback_single_file,
             rollback_entire_session,
-            delete_session
+            delete_session,
+            export_session_file
         ])
         .run(tauri::generate_context!())
         .expect("AgentFlight Tauri uygulamasi baslatilamadi");
