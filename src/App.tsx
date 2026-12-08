@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertOctagon,
   ArrowLeft,
+  Ban,
   CheckCircle2,
   Clock,
+  Download,
   FileCode2,
   FileDiff,
   FolderOpen,
@@ -18,6 +20,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  Square,
   ShieldCheck,
   Terminal,
   Trash2,
@@ -26,20 +29,25 @@ import {
 } from "lucide-react";
 import {
   deleteSession,
+  exportSessionFile,
   getDbPath,
   getFileDiff,
   getSessionDetail,
   hideWindow,
   listProfiles,
   listSessions,
+  onFlightEvent,
+  onFlightFinished,
   quitApp,
   rollbackEntireSession,
   rollbackSingleFile,
+  runningFlights,
   startFlight,
+  stopFlight,
   toggleExpandWindow,
   togglePinWindow,
 } from "./api";
-import { AboutModal, ConfirmRollbackModal, NewFlightModal } from "./components/Modals";
+import { AboutModal, ConfirmModal, ConfirmRollbackModal, NewFlightModal } from "./components/Modals";
 import type {
   AgentProfile,
   DiffLine,
@@ -81,6 +89,29 @@ function profileBadgeStyle(profile: string): string {
       return "bg-slate-700/40 text-slate-300 border-slate-600/40";
   }
 }
+
+function StatusIcon({ status }: { status: string }) {
+  switch (status) {
+    case "completed":
+      return <CheckCircle2 aria-label="Tamamlandi" className="h-3.5 w-3.5 text-emerald-400" />;
+    case "failed":
+      return <XCircle aria-label="Basarisiz" className="h-3.5 w-3.5 text-rose-400" />;
+    case "interrupted":
+      return <Square aria-label="Durduruldu" className="h-3 w-3 text-amber-400" />;
+    case "aborted":
+      return <Ban aria-label="Yarim kaldi" className="h-3.5 w-3.5 text-slate-400" />;
+    default:
+      return <Activity aria-label="Calisiyor" className="h-3.5 w-3.5 animate-pulse text-sky-400" />;
+  }
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  running: "Calisiyor",
+  completed: "Tamamlandi",
+  failed: "Basarisiz",
+  interrupted: "Durduruldu",
+  aborted: "Yarim kaldi",
+};
 
 function renderMaskedContent(text: string): React.ReactNode {
   const parts = text.split(/(\[MASKED:[A-Z0-9_]+\])/g);
@@ -127,6 +158,13 @@ export default function App() {
     | null
   >(null);
   const [toast, setToast] = useState<Toast | null>(null);
+  const [running, setRunning] = useState<Set<string>>(new Set());
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+
+  // Olay dinleyicileri bir kez kurulur; guncel secimi ref'ten okurlar
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedId;
+  const logEndRef = useRef<HTMLDivElement | null>(null);
 
   const isCompactLayout = !isExpanded && windowWidth < 720;
 
@@ -185,7 +223,10 @@ export default function App() {
         const d = await getSessionDetail(sessionId);
         setDetail(d);
         if (d.file_changes.length > 0) {
-          setSelectedFile(d.file_changes[0]);
+          // Yenilemede kullanicinin sectigi dosya korunur
+          setSelectedFile(
+            (prev) => d.file_changes.find((f) => f.id === prev?.id) ?? d.file_changes[0]
+          );
         } else {
           setSelectedFile(null);
           setDiffLines([]);
@@ -202,6 +243,67 @@ export default function App() {
       loadDetail(selectedId);
     }
   }, [selectedId, loadDetail]);
+
+  // Canli ucus olaylari: secili oturuma aninda eklenir
+  useEffect(() => {
+    runningFlights().then((ids) => setRunning(new Set(ids)));
+    const offEvent = onFlightEvent((ev) => {
+      if (ev.session_id !== selectedIdRef.current) return;
+      setDetail((prev) =>
+        prev && prev.summary.session.id === ev.session_id && !prev.events.some((e) => e.id === ev.id)
+          ? { ...prev, events: [...prev.events, ev] }
+          : prev
+      );
+    });
+    const offFinished = onFlightFinished((f) => {
+      setRunning((prev) => {
+        const next = new Set(prev);
+        next.delete(f.session_id);
+        return next;
+      });
+      if (f.error) {
+        showToast("error", `Ucus hatasi: ${f.error}`);
+      } else if (f.result) {
+        const r = f.result;
+        showToast(
+          r.status === "completed" ? "success" : "info",
+          `Ucus bitti (${STATUS_LABEL[r.status] ?? r.status}). ${r.file_change_count} dosya, ${r.masked_secret_count} sir maskelendi.`
+        );
+      }
+      refreshSessions(true);
+      if (selectedIdRef.current === f.session_id) loadDetail(f.session_id);
+    });
+    return () => {
+      offEvent.then((off) => off());
+      offFinished.then((off) => off());
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // CLI'dan baslatilan ve hala calisan oturumlar icin hafif yoklama
+  const hasExternalRunning = sessions.some(
+    (s) => s.session.status === "running" && !running.has(s.session.id)
+  );
+  useEffect(() => {
+    if (!hasExternalRunning) return;
+    const timer = setInterval(() => {
+      refreshSessions(true);
+      const sel = selectedIdRef.current;
+      if (sel && sessions.some((s) => s.session.id === sel && s.session.status === "running")) {
+        loadDetail(sel);
+      }
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [hasExternalRunning, sessions, refreshSessions, loadDetail]);
+
+  const selectedIsRunning =
+    !!detail &&
+    (running.has(detail.summary.session.id) || detail.summary.session.status === "running");
+
+  // Calisan oturumun gunlugu en alta kayar
+  useEffect(() => {
+    if (selectedIsRunning) logEndRef.current?.scrollIntoView({ block: "end" });
+  }, [detail?.events.length, selectedIsRunning]);
 
   useEffect(() => {
     if (!selectedFile || selectedFile.is_binary) {
@@ -227,7 +329,7 @@ export default function App() {
 
   const errorEvents = useMemo(() => {
     if (!detail) return [];
-    return detail.events.filter((ev) => ev.is_error || ev.kind === "stderr" || ev.kind === "error");
+    return detail.events.filter((ev) => ev.is_error);
   }, [detail]);
 
   const handleToggleExpand = async () => {
@@ -251,14 +353,13 @@ export default function App() {
   const handleStartFlight = async (profile: string, command: string, cwd: string) => {
     setBusyAction(true);
     try {
-      const res = await startFlight(profile, command, cwd);
+      const sessionId = await startFlight(profile, command, cwd);
+      setRunning((prev) => new Set(prev).add(sessionId));
       setNewFlightOpen(false);
-      showToast(
-        "success",
-        `Ucus tamamlandi (${res.status}). ${res.file_change_count} dosya degisikligi, ${res.masked_secret_count} sir maskelendi.`
-      );
-      await refreshSessions(false);
-      setSelectedId(res.session_id);
+      showToast("info", "Ucus basladi; cikti canli olarak kaydediliyor.");
+      await refreshSessions(true);
+      setActiveTab("logs");
+      setSelectedId(sessionId);
       if (isCompactLayout) {
         setCompactView("detail");
       }
@@ -266,6 +367,24 @@ export default function App() {
       showToast("error", String(err));
     } finally {
       setBusyAction(false);
+    }
+  };
+
+  const handleStopFlight = async (sessionId: string) => {
+    try {
+      const stopped = await stopFlight(sessionId);
+      showToast("info", stopped ? "Durdurma istegi gonderildi." : "Bu ucus bu pencereden baslatilmadi; terminalden Ctrl+C ile durdurun.");
+    } catch (err) {
+      showToast("error", String(err));
+    }
+  };
+
+  const handleExport = async (sessionId: string, format: "md" | "json") => {
+    try {
+      const path = await exportSessionFile(sessionId, format);
+      showToast("success", `Disari aktarildi: ${path}`);
+    } catch (err) {
+      showToast("error", String(err));
     }
   };
 
@@ -293,12 +412,16 @@ export default function App() {
   };
 
   const handleDeleteSession = async (sessionId: string) => {
+    setBusyAction(true);
     try {
       await deleteSession(sessionId);
       showToast("info", "Oturum kaydi silindi.");
+      setDeleteTarget(null);
       await refreshSessions(false);
     } catch (err) {
       showToast("error", String(err));
+    } finally {
+      setBusyAction(false);
     }
   };
 
@@ -430,13 +553,9 @@ export default function App() {
                         <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
                           <Clock className="h-3 w-3" />
                           {formatTime(s.started_at)}
-                          {s.status === "completed" ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                          ) : s.status === "failed" ? (
-                            <XCircle className="h-3.5 w-3.5 text-rose-400" />
-                          ) : (
-                            <Activity className="h-3.5 w-3.5 animate-pulse text-amber-400" />
-                          )}
+                          <span title={STATUS_LABEL[s.status] ?? s.status}>
+                            <StatusIcon status={running.has(s.id) ? "running" : s.status} />
+                          </span>
                         </div>
                       </div>
 
@@ -468,10 +587,12 @@ export default function App() {
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleDeleteSession(s.id);
+                            setDeleteTarget(s.id);
                           }}
+                          disabled={running.has(s.id)}
                           title="Kaydi sil"
-                          className="opacity-0 group-hover:opacity-100 rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400 transition"
+                          aria-label="Kaydi sil"
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400 transition disabled:hidden"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -519,7 +640,36 @@ export default function App() {
                       </span>
                     </div>
 
-                    {detail.file_changes.some((f) => !f.rolled_back) && (
+                    <div className="flex items-center gap-1.5">
+                    {selectedIsRunning ? (
+                      <button
+                        onClick={() => handleStopFlight(detail.summary.session.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
+                      >
+                        <Square className="h-3 w-3" />
+                        Durdur
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          onClick={() => handleExport(detail.summary.session.id, "md")}
+                          title="Markdown olarak disari aktar"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-600"
+                        >
+                          <Download className="h-3 w-3" />
+                          MD
+                        </button>
+                        <button
+                          onClick={() => handleExport(detail.summary.session.id, "json")}
+                          title="JSON olarak disari aktar"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-600"
+                        >
+                          <Download className="h-3 w-3" />
+                          JSON
+                        </button>
+                      </>
+                    )}
+                    {!selectedIsRunning && detail.file_changes.some((f) => !f.rolled_back) && (
                       <button
                         onClick={() =>
                           setRollbackTarget({
@@ -533,9 +683,21 @@ export default function App() {
                         Geri Al
                       </button>
                     )}
+                    </div>
                   </div>
 
-                  <div className="mt-1.5 truncate font-mono text-[11px] text-slate-100">
+                  <div className="mt-1.5 flex items-center gap-2 text-[10px] text-slate-400">
+                    <StatusIcon status={selectedIsRunning ? "running" : detail.summary.session.status} />
+                    <span>
+                      {STATUS_LABEL[selectedIsRunning ? "running" : detail.summary.session.status] ??
+                        detail.summary.session.status}
+                      {detail.summary.session.exit_code !== null && !selectedIsRunning
+                        ? ` - cikis kodu ${detail.summary.session.exit_code}`
+                        : ""}
+                    </span>
+                  </div>
+
+                  <div className="mt-1 truncate font-mono text-[11px] text-slate-100">
                     $ {detail.summary.session.command}
                   </div>
                   {!isCompactLayout && (
@@ -631,6 +793,7 @@ export default function App() {
                             </span>
                           </div>
                         ))}
+                        <div ref={logEndRef} />
                       </div>
                     </div>
                   )}
@@ -700,7 +863,7 @@ export default function App() {
                               <span className="truncate font-mono text-[11px] text-slate-200">
                                 {selectedFile.rel_path}
                               </span>
-                              {!selectedFile.rolled_back && !selectedFile.is_binary && (
+                              {!selectedFile.rolled_back && selectedFile.restorable && !selectedIsRunning && (
                                 <button
                                   onClick={() =>
                                     setRollbackTarget({ mode: "file", change: selectedFile })
@@ -714,9 +877,14 @@ export default function App() {
                             </div>
 
                             <div className="flex-1 overflow-auto bg-[#070a10] p-2.5 font-mono text-[11px]">
+                              {!selectedFile.restorable && !selectedFile.rolled_back && (
+                                <div className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 font-sans text-[11px] text-amber-200">
+                                  Bu dosyanin ham yedegi yok (cok buyuk ya da eski kayit); otomatik geri alinamaz.
+                                </div>
+                              )}
                               {selectedFile.is_binary ? (
                                 <div className="p-4 text-center text-slate-400">
-                                  Ikili dosya ({selectedFile.size_bytes} bayt).
+                                  Ikili veya buyuk dosya ({selectedFile.size_bytes.toLocaleString("tr-TR")} bayt); fark gosterilmiyor.
                                 </div>
                               ) : (
                                 diffLines.map((line, idx) => (
@@ -841,12 +1009,19 @@ export default function App() {
             ? "Bu dosya oturum baslamadan onceki haline dondurulecek."
             : "Bu oturumdaki tum dosya degisiklikleri onceki haline dondurulecek."
         }
-        hasWarning={
-          rollbackTarget?.mode === "file" && rollbackTarget.change.has_masked_secrets
-        }
         busy={busyAction}
         onClose={() => setRollbackTarget(null)}
         onConfirm={handleConfirmRollback}
+      />
+
+      <ConfirmModal
+        open={deleteTarget !== null}
+        title="Ucus kaydi silinsin mi?"
+        description="Gunluk, dosya farklari ve geri alma yedekleri kalici olarak silinir. Calisma dizinindeki dosyalara dokunulmaz."
+        confirmLabel={busyAction ? "Siliniyor..." : "Kalici Olarak Sil"}
+        busy={busyAction}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => deleteTarget && handleDeleteSession(deleteTarget)}
       />
 
       <AboutModal open={aboutOpen} dbPath={dbPath} onClose={() => setAboutOpen(false)} />

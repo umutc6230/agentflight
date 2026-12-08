@@ -14,7 +14,7 @@ export interface SessionRecord {
   started_at: string;
   ended_at: string | null;
   exit_code: number | null;
-  status: "running" | "completed" | "failed" | string;
+  status: "running" | "completed" | "failed" | "interrupted" | "aborted" | string;
   masked_secret_count: number;
 }
 
@@ -49,6 +49,8 @@ export interface FileChangeRecord {
   has_masked_secrets: boolean;
   size_bytes: number;
   rolled_back: boolean;
+  /** Ham yedek var ve birebir geri alinabilir */
+  restorable: boolean;
 }
 
 export interface SessionDetail {
@@ -71,4 +73,10 @@ export interface RunResult {
   file_change_count: number;
   error_count: number;
   masked_secret_count: number;
+}
+
+export interface FlightFinished {
+  session_id: string;
+  result: RunResult | null;
+  error: string | null;
 }

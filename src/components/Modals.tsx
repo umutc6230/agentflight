@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ExternalLink,
@@ -7,6 +7,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import type { AgentProfile } from "../types";
@@ -20,6 +21,16 @@ interface NewFlightModalProps {
   onSubmit: (profile: string, command: string, cwd: string) => void;
 }
 
+const LAST_CWD_KEY = "agentflight.lastCwd";
+
+/** Kara kutu ciktiyi kaydettigi icin ajanlarin etkilesimsiz (tek seferlik) modlari kullanilir. */
+const PROFILE_TEMPLATES: Record<string, string> = {
+  claude: 'claude -p "Testleri calistir ve hatalari duzelt"',
+  codex: 'codex exec "Testleri calistir ve hatalari duzelt"',
+  opencode: 'opencode run "Testleri calistir ve hatalari duzelt"',
+  custom: "",
+};
+
 export const NewFlightModal: React.FC<NewFlightModalProps> = ({
   open,
   profiles,
@@ -28,17 +39,15 @@ export const NewFlightModal: React.FC<NewFlightModalProps> = ({
   onSubmit,
 }) => {
   const [profile, setProfile] = useState("claude");
-  const [command, setCommand] = useState("claude -p \"Merhaba\"");
-  const [cwd, setCwd] = useState("C:\\Users\\umuti\\projects");
+  const [command, setCommand] = useState(PROFILE_TEMPLATES.claude);
+  // Son kullanilan klasor hatirlanir; kullaniciya ozel bir yol koda gomulmez
+  const [cwd, setCwd] = useState(() => localStorage.getItem(LAST_CWD_KEY) ?? "");
 
   if (!open) return null;
 
   const handleProfileChange = (id: string) => {
     setProfile(id);
-    const found = profiles.find((p) => p.id === id);
-    if (found && found.default_binary) {
-      setCommand(`${found.default_binary} --version`);
-    }
+    setCommand(PROFILE_TEMPLATES[id] ?? "");
   };
 
   return (
@@ -69,6 +78,7 @@ export const NewFlightModal: React.FC<NewFlightModalProps> = ({
           onSubmit={(e) => {
             e.preventDefault();
             if (!command.trim() || !cwd.trim()) return;
+            localStorage.setItem(LAST_CWD_KEY, cwd.trim());
             onSubmit(profile, command.trim(), cwd.trim());
           }}
           className="space-y-4 p-5"
@@ -109,7 +119,7 @@ export const NewFlightModal: React.FC<NewFlightModalProps> = ({
               type="text"
               value={cwd}
               onChange={(e) => setCwd(e.target.value)}
-              placeholder="C:\Users\umuti\projects\proje-adi"
+              placeholder="C:\Projeler\proje-adi"
               className="w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3.5 py-2.5 font-mono text-xs text-slate-100 outline-none focus:border-amber-500"
               required
             />
@@ -130,10 +140,10 @@ export const NewFlightModal: React.FC<NewFlightModalProps> = ({
                 required
               />
             </div>
-            <p className="mt-1.5 text-[11px] text-slate-400">
-              Terminalden de kullanabilirsiniz:{" "}
+            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+              Etkilesimli (TUI) ajanlar icin terminalden:{" "}
               <code className="rounded bg-slate-800 px-1.5 py-0.5 text-amber-300">
-                agentflight run --profile {profile} -- &lt;komut&gt;
+                agentflight-cli run -i --profile {profile} -- {profile === "custom" ? "<komut>" : profile}
               </code>
             </p>
           </div>
@@ -166,7 +176,6 @@ interface ConfirmRollbackModalProps {
   open: boolean;
   title: string;
   description: string;
-  hasWarning?: boolean;
   busy: boolean;
   onClose: () => void;
   onConfirm: (force: boolean) => void;
@@ -176,12 +185,15 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
   open,
   title,
   description,
-  hasWarning,
   busy,
   onClose,
   onConfirm,
 }) => {
   const [force, setForce] = useState(false);
+  // Her acilista guvenli varsayilana don: bir onceki "zorla" secimi tasinmaz
+  useEffect(() => {
+    if (open) setForce(false);
+  }, [open]);
   if (!open) return null;
 
   return (
@@ -197,14 +209,13 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
           </div>
         </div>
 
-        {hasWarning && (
-          <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-            <span>
-              Bu dosya kayit sirasinda maskelenmis sir iceriyor. Zorla geri alma secilmezse guvenlik amaciyla korunur.
-            </span>
-          </div>
-        )}
+        <div className="mt-3 flex items-start gap-2 rounded-xl border border-slate-700 bg-slate-900/60 p-3 text-xs text-slate-300">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+          <span>
+            Geri alma ham yedekten birebir yapilir; maskeli icerik asla dosyaya yazilmaz. Sorunlu tek bir dosya
+            bile varsa hicbir dosyaya dokunulmaz.
+          </span>
+        </div>
 
         <label className="mt-4 flex cursor-pointer items-center gap-2 text-xs text-slate-300">
           <input
@@ -213,7 +224,7 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
             onChange={(e) => setForce(e.target.checked)}
             className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 accent-amber-500"
           />
-          Cakisma veya maskeli icerik varsa bile zorla geri al
+          Dosya oturumdan sonra degistiyse bile uzerine yaz
         </label>
 
         <div className="mt-5 flex justify-end gap-2">
@@ -231,6 +242,66 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
           >
             <RotateCcw className="h-3.5 w-3.5" />
             {busy ? "Geri Aliniyor..." : "Guvenle Geri Al"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface ConfirmModalProps {
+  open: boolean;
+  title: string;
+  description: string;
+  confirmLabel: string;
+  busy?: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}
+
+/** Geri donusu olmayan islemler icin genel onay penceresi (native confirm yerine). */
+export const ConfirmModal: React.FC<ConfirmModalProps> = ({
+  open,
+  title,
+  description,
+  confirmLabel,
+  busy,
+  onClose,
+  onConfirm,
+}) => {
+  if (!open) return null;
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+    >
+      <div className="w-full max-w-sm rounded-2xl border border-slate-700 bg-[#0f1623] p-5 shadow-2xl">
+        <div className="flex items-start gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-400">
+            <AlertTriangle className="h-4 w-4" />
+          </div>
+          <div className="flex-1">
+            <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-400">{description}</p>
+          </div>
+        </div>
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            onClick={onClose}
+            disabled={busy}
+            className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+          >
+            Vazgec
+          </button>
+          <button
+            onClick={onConfirm}
+            disabled={busy}
+            autoFocus
+            className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            {confirmLabel}
           </button>
         </div>
       </div>

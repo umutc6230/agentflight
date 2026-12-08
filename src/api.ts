@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AgentProfile,
   DiffLine,
+  EventRecord,
   FileChangeRecord,
-  RunResult,
+  FlightFinished,
   SessionDetail,
   SessionSummary,
 } from "./types";
@@ -169,6 +171,7 @@ const DEMO_DETAIL: SessionDetail = {
       has_masked_secrets: false,
       size_bytes: 312,
       rolled_back: false,
+      restorable: true,
     },
     {
       id: 102,
@@ -184,6 +187,7 @@ const DEMO_DETAIL: SessionDetail = {
       has_masked_secrets: false,
       size_bytes: 194,
       rolled_back: false,
+      restorable: true,
     },
   ],
 };
@@ -233,15 +237,40 @@ export async function getFileDiff(changeId: number): Promise<DiffLine[]> {
   return invoke<DiffLine[]>("get_file_diff", { changeId });
 }
 
-export async function startFlight(
-  profile: string,
-  command: string,
-  cwd: string
-): Promise<RunResult> {
+/** Ucusu arka planda baslatir, oturum ID'sini hemen dondurur. */
+export async function startFlight(profile: string, command: string, cwd: string): Promise<string> {
   if (!isTauriRuntime()) {
     throw new Error("Yeni ucus baslatmak icin masaustu (Tauri) uygulamasini kullanin.");
   }
-  return invoke<RunResult>("start_flight", { profile, command, cwd });
+  return invoke<string>("start_flight", { profile, command, cwd });
+}
+
+export async function stopFlight(sessionId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("stop_flight", { sessionId });
+}
+
+export async function runningFlights(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("running_flights");
+}
+
+/** Oturumu data/exports altina yazar ve dosya yolunu dondurur. */
+export async function exportSessionFile(sessionId: string, format: "md" | "json"): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Disari aktarma masaustu (Tauri) uygulamasinda aktif.");
+  }
+  return invoke<string>("export_session_file", { sessionId, format });
+}
+
+export async function onFlightEvent(cb: (ev: EventRecord) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<EventRecord>("flight-event", (e) => cb(e.payload));
+}
+
+export async function onFlightFinished(cb: (f: FlightFinished) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<FlightFinished>("flight-finished", (e) => cb(e.payload));
 }
 
 export async function rollbackSingleFile(
