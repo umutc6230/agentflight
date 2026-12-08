@@ -26,10 +26,12 @@
 ## Features
 
 - **Universal CLI Wrapper & Built-in Profiles:** Wrap `claude`, `codex`, `opencode`, or any custom CLI command via `agentflight-cli` or directly from the desktop UI.
-- **Automatic Secret Redaction:** Masks API keys (`sk-ant-...`, `sk-or-v1-...`, `sk-proj-...`, `ghp_...`, `AIza...`, `AKIA...`), Bearer tokens, JWTs, `.env` credentials, URL passwords, and PEM private keys into `[MASKED:...]` before writing to SQLite.
+- **Automatic Secret Redaction:** Masks API keys (`sk-ant-...`, `sk-or-v1-...`, `sk-proj-...`, `ghp_...`, `AIza...`, `AKIA...`), Bearer tokens, JWTs, `.env`/JSON/YAML credentials (`API_KEY=`, `"apiKey":`, `password:`), URL passwords, and PEM private keys (including keys printed across several output lines) into `[MASKED:...]` before writing to SQLite.
+- **Live Log Streaming:** Output appears in the desktop app while the agent runs, with a **Stop** button. Non-UTF-8 output (for example Turkish `cmd` output) is decoded instead of being dropped.
 - **Before/After Workspace Diffs:** Captures SHA-256 workspace snapshots before and after each run and renders color-coded line diffs for created, modified, and deleted files.
 - **Error Timeline:** Isolates `stderr` and error-flagged events into a dedicated chronological timeline for rapid debugging.
-- **Safe Rollback with Conflict Protection:** Restores a single file or an entire session atomically. Verifies the current file SHA-256 hash against the post-run hash before overwriting to prevent clobbering manual edits.
+- **Safe Rollback with Conflict Protection:** Restores a single file or an entire session byte for byte from a local backup store (`data/blobs/`), including binary and non-UTF-8 files. Every file is checked first (SHA-256 against the post-run hash, deleted files re-created later, missing backups); if any file has a problem, nothing is touched.
+- **Export & Retention:** Export a session as Markdown or JSON (masked content only) and prune old sessions.
 - **System Tray Popover + Expandable UI:** Lives quietly in the Windows system tray (`420 x 620` frameless bottom-right popover) with Pin and Expand (`1140 x 740`) controls for deep diff inspection.
 - **100% Portable:** Zero installation, zero registry writes, zero AppData pollution. Everything lives alongside the executable in `data/agentflight.db`.
 
@@ -69,11 +71,11 @@ flowchart LR
 agentflight/
 ├── crates/
 │   ├── agentflight-core/   # SQLite store, secret redaction, snapshot/diff, safe rollback, runner
-│   └── agentflight-cli/    # CLI wrapper (run, list, rollback)
+│   └── agentflight-cli/    # CLI wrapper (run, list, rollback, export, prune)
 ├── src-tauri/              # Tauri v2 backend, system tray icon, popover window management
 ├── src/                    # React + TypeScript + Tailwind CSS UI
 ├── docs/screenshots/       # Live UI screenshots
-└── data/                   # Portable SQLite database (agentflight.db)
+└── data/                   # Portable SQLite database, rollback backups (blobs/), exports/
 ```
 
 ## Installation & Usage
@@ -81,14 +83,24 @@ agentflight/
 ### CLI Usage
 
 ```powershell
-# Wrap any coding agent or command
+# Wrap any coding agent or command (output is recorded; Ctrl+C stops it and still records file changes)
 agentflight-cli.exe run --profile claude -- claude -p "Fix auth middleware tests"
+
+# Interactive (TUI) agents: the terminal goes to the agent, file changes are recorded
+agentflight-cli.exe run -i --profile claude -- claude
 
 # List recorded flight sessions
 agentflight-cli.exe list
 
-# Safely roll back all file changes from a session
+# Safely roll back all file changes from a session (an ID prefix is enough)
 agentflight-cli.exe rollback <session_id>
+
+# Overwrite even if a file changed after the session (masked content is never written)
+agentflight-cli.exe rollback <session_id> --force
+
+# Export a session and delete sessions older than 30 days
+agentflight-cli.exe export <session_id> --format md --output flight.md
+agentflight-cli.exe prune --older-than-days 30
 ```
 
 ### Build from Source
@@ -116,9 +128,10 @@ cargo build --release -p agentflight-app -p agentflight-cli
 
 ## Security & Data Protection
 
-- All telemetry, logs, and snapshots remain strictly local in `data/agentflight.db`.
-- Secret patterns are redacted in memory before database persistence.
-- Files containing masked secrets are flagged (`has_masked_secrets`) and protected from accidental rollback unless explicitly forced.
+- All logs and snapshots remain strictly local in `data/agentflight.db`.
+- Secret patterns are redacted in memory before database persistence; exports contain masked content only.
+- Rollback backups in `data/blobs/` hold the **original, unmasked bytes** of changed files (the same content that was already on disk in your workspace). They are created owner-only on Linux/macOS (`0700`/`0600`); on Windows they inherit the folder ACL, so keep the portable folder inside your user profile. `prune` and session deletion remove unused backups.
+- The desktop webview runs with a restrictive Content Security Policy.
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ## Product Owner

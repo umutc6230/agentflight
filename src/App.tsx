@@ -997,8 +997,10 @@ export default function App() {
         onSubmit={handleStartFlight}
       />
 
+      {/* Kosullu render: kapaninca state (zorla secimi) tamamen sifirlanir */}
+      {rollbackTarget && (
       <ConfirmRollbackModal
-        open={rollbackTarget !== null}
+        open
         title={
           rollbackTarget?.mode === "file"
             ? `Dosyayi Geri Al: ${rollbackTarget.change.rel_path}`
@@ -1013,6 +1015,7 @@ export default function App() {
         onClose={() => setRollbackTarget(null)}
         onConfirm={handleConfirmRollback}
       />
+      )}
 
       <ConfirmModal
         open={deleteTarget !== null}

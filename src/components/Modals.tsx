@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
   AlertTriangle,
   ExternalLink,
@@ -189,11 +189,8 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
   onClose,
   onConfirm,
 }) => {
+  // Cagiran taraf modali kapaninca DOM'dan kaldirir; her acilis "zorla"=false ile baslar
   const [force, setForce] = useState(false);
-  // Her acilista guvenli varsayilana don: bir onceki "zorla" secimi tasinmaz
-  useEffect(() => {
-    if (open) setForce(false);
-  }, [open]);
   if (!open) return null;
 
   return (
