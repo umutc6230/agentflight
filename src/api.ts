@@ -268,3 +268,23 @@ export async function deleteSession(sessionId: string): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("delete_session", { sessionId });
 }
+
+export async function toggleExpandWindow(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("toggle_expand_window");
+}
+
+export async function togglePinWindow(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("toggle_pin_window");
+}
+
+export async function hideWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("hide_window");
+}
+
+export async function quitApp(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("quit_app");
+}

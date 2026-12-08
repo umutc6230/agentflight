@@ -7,12 +7,90 @@ use agentflight_core::{
 };
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, Size, State, WebviewWindow, WindowEvent};
+
+const COMPACT_W: f64 = 420.0;
+const COMPACT_H: f64 = 620.0;
+const EXPANDED_W: f64 = 1140.0;
+const EXPANDED_H: f64 = 740.0;
+
+struct UiState {
+    expanded: AtomicBool,
+    pinned: AtomicBool,
+}
 
 #[derive(Debug, Serialize)]
 struct SessionDetail {
     summary: SessionSummary,
     events: Vec<EventRecord>,
     file_changes: Vec<FileChangeRecord>,
+}
+
+fn position_bottom_right(window: &WebviewWindow) {
+    if let Ok(Some(monitor)) = window.current_monitor() {
+        let work = monitor.work_area();
+        let size = window.outer_size().unwrap_or_default();
+        let margin = 12i32;
+        let x = work.position.x + work.size.width as i32 - size.width as i32 - margin;
+        let y = work.position.y + work.size.height as i32 - size.height as i32 - margin;
+        let _ = window.set_position(PhysicalPosition::new(x.max(work.position.x), y.max(work.position.y)));
+    }
+}
+
+fn apply_window_mode(window: &WebviewWindow, expanded: bool) {
+    if expanded {
+        let _ = window.set_size(Size::Logical(LogicalSize::new(EXPANDED_W, EXPANDED_H)));
+        let _ = window.center();
+    } else {
+        let _ = window.set_size(Size::Logical(LogicalSize::new(COMPACT_W, COMPACT_H)));
+        position_bottom_right(window);
+    }
+}
+
+fn toggle_popover(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let visible = window.is_visible().unwrap_or(false);
+        if visible {
+            let _ = window.hide();
+        } else {
+            let state = app.state::<UiState>();
+            if !state.expanded.load(Ordering::Relaxed) {
+                position_bottom_right(&window);
+            }
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+}
+
+#[tauri::command]
+fn toggle_expand_window(window: WebviewWindow, state: State<'_, UiState>) -> bool {
+    let next = !state.expanded.load(Ordering::Relaxed);
+    state.expanded.store(next, Ordering::Relaxed);
+    apply_window_mode(&window, next);
+    let _ = window.show();
+    let _ = window.set_focus();
+    next
+}
+
+#[tauri::command]
+fn toggle_pin_window(state: State<'_, UiState>) -> bool {
+    let next = !state.pinned.load(Ordering::Relaxed);
+    state.pinned.store(next, Ordering::Relaxed);
+    next
+}
+
+#[tauri::command]
+fn hide_window(window: WebviewWindow) {
+    let _ = window.hide();
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -125,8 +203,73 @@ fn split_command_line(input: &str) -> Vec<String> {
 
 fn main() {
     tauri::Builder::default()
+        .manage(UiState {
+            expanded: AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
+        })
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            // Ilk acilista sag-alt koseye yerlestir
+            if let Some(window) = app.get_webview_window("main") {
+                position_bottom_right(&window);
+            }
+
+            // Sistem tepsisi menusu ve ikonu
+            let show_item = MenuItem::with_id(app, "toggle", "Ac / Gizle", true, None::<&str>)?;
+            let expand_item = MenuItem::with_id(app, "expand", "Genislet / Kompakt", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Cikis", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &expand_item, &quit_item])?;
+
+            let mut builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("AgentFlight - AI Ajan Kara Kutusu")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "toggle" => toggle_popover(app),
+                    "expand" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let state = app.state::<UiState>();
+                            let next = !state.expanded.load(Ordering::Relaxed);
+                            state.expanded.store(next, Ordering::Relaxed);
+                            apply_window_mode(&window, next);
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_popover(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                builder = builder.icon(icon.clone());
+            }
+            let _tray = builder.build(app)?;
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::Focused(false) = event {
+                let state = window.state::<UiState>();
+                if !state.expanded.load(Ordering::Relaxed) && !state.pinned.load(Ordering::Relaxed) {
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            toggle_expand_window,
+            toggle_pin_window,
+            hide_window,
+            quit_app,
             get_db_path,
             list_profiles,
             list_sessions,
