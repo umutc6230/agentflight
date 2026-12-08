@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
+ignore = "0.4"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -15,7 +16,9 @@ sha2 = "0.10"
 similar = "2"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
-walkdir = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Globalization"] }
 
 [dev-dependencies]
 tempfile = "3"

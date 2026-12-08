@@ -1,7 +1,13 @@
 use crate::error::{AgentFlightError, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Bu sureden uzun heartbeat almayan `running` oturum, sarmalayici olmus sayilir.
+pub const STALE_AFTER_SECS: i64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -42,44 +48,121 @@ pub struct FileChangeRecord {
     pub timestamp: String,
     pub rel_path: String,
     pub change_type: String,
+    /// Goruntuleme icin maskelenmis metin (ikili/buyuk dosyada `None`)
     pub before_content: Option<String>,
     pub after_content: Option<String>,
+    /// Ham baytlarin SHA-256'si; `before_hash` ayni zamanda blob yedeginin anahtari
     pub before_hash: Option<String>,
     pub after_hash: Option<String>,
     pub is_binary: bool,
     pub has_masked_secrets: bool,
     pub size_bytes: i64,
     pub rolled_back: bool,
+    /// Sorgu aninda hesaplanir: bu degisiklik birebir geri alinabilir mi
+    #[serde(default)]
+    pub restorable: bool,
 }
 
 pub struct Database {
     conn: Connection,
+    blob_dir: Option<PathBuf>,
+}
+
+const SESSION_COLS: &str =
+    "s.id, s.agent_profile, s.command, s.cwd, s.started_at, s.ended_at, s.exit_code, s.status, s.masked_secret_count";
+const SUMMARY_COUNTS: &str = "(SELECT COUNT(*) FROM events e WHERE e.session_id = s.id),
+     (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id AND e.is_error = 1),
+     (SELECT COUNT(*) FROM file_changes f WHERE f.session_id = s.id)";
+const FILE_CHANGE_COLS: &str = "id, session_id, timestamp, rel_path, change_type,
+     before_content, after_content, before_hash, after_hash,
+     is_binary, has_masked_secrets, size_bytes, rolled_back";
+
+fn session_from_row(row: &Row) -> rusqlite::Result<SessionRecord> {
+    Ok(SessionRecord {
+        id: row.get(0)?,
+        agent_profile: row.get(1)?,
+        command: row.get(2)?,
+        cwd: row.get(3)?,
+        started_at: row.get(4)?,
+        ended_at: row.get(5)?,
+        exit_code: row.get(6)?,
+        status: row.get(7)?,
+        masked_secret_count: row.get(8)?,
+    })
+}
+
+fn summary_from_row(row: &Row) -> rusqlite::Result<SessionSummary> {
+    Ok(SessionSummary {
+        session: session_from_row(row)?,
+        event_count: row.get(9)?,
+        error_count: row.get(10)?,
+        file_change_count: row.get(11)?,
+    })
+}
+
+fn file_change_from_row(row: &Row) -> rusqlite::Result<FileChangeRecord> {
+    Ok(FileChangeRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        timestamp: row.get(2)?,
+        rel_path: row.get(3)?,
+        change_type: row.get(4)?,
+        before_content: row.get(5)?,
+        after_content: row.get(6)?,
+        before_hash: row.get(7)?,
+        after_hash: row.get(8)?,
+        is_binary: row.get::<_, i32>(9)? != 0,
+        has_masked_secrets: row.get::<_, i32>(10)? != 0,
+        size_bytes: row.get(11)?,
+        rolled_back: row.get::<_, i32>(12)? != 0,
+        restorable: false,
+    })
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl Database {
+    /// Veritabanini acar; ham bayt yedekleri `<db klasoru>/blobs` altinda tutulur.
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        let db = Self { conn };
+        let blob_dir = parent
+            .map(|p| p.join("blobs"))
+            .unwrap_or_else(|| PathBuf::from("blobs"));
+        let db = Self {
+            conn,
+            blob_dir: Some(blob_dir),
+        };
         db.init_schema()?;
         Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            blob_dir: None,
+        };
         db.init_schema()?;
         Ok(db)
     }
 
+    pub fn blob_dir(&self) -> Option<&Path> {
+        self.blob_dir.as_deref()
+    }
+
     fn init_schema(&self) -> Result<()> {
+        // GUI ve CLI ayni dosyaya ayni anda yazabilir: kilitte hemen hata vermek yerine bekle
+        self.conn.busy_timeout(std::time::Duration::from_secs(10))?;
         self.conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS sessions (
@@ -127,13 +210,23 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_file_changes_session ON file_changes(session_id);
             "#,
         )?;
+
+        // v0.2 gocu: sarmalayicinin hayatta oldugunu gosteren heartbeat kolonu
+        let has_heartbeat: bool = self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'heartbeat_at'")?
+            .exists([])?;
+        if !has_heartbeat {
+            self.conn
+                .execute("ALTER TABLE sessions ADD COLUMN heartbeat_at TEXT", [])?;
+        }
         Ok(())
     }
 
     pub fn create_session(&self, session: &SessionRecord) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO sessions (id, agent_profile, command, cwd, started_at, ended_at, exit_code, status, masked_secret_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO sessions (id, agent_profile, command, cwd, started_at, ended_at, exit_code, status, masked_secret_count, heartbeat_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5)",
             params![
                 session.id,
                 session.agent_profile,
@@ -149,6 +242,14 @@ impl Database {
         Ok(())
     }
 
+    pub fn touch_heartbeat(&self, session_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET heartbeat_at = ?2 WHERE id = ?1",
+            params![session_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
     pub fn finish_session(
         &self,
         session_id: &str,
@@ -159,11 +260,46 @@ impl Database {
     ) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions
-             SET ended_at = ?2, exit_code = ?3, status = ?4, masked_secret_count = ?5
+             SET ended_at = ?2, exit_code = ?3, status = ?4, masked_secret_count = ?5, heartbeat_at = ?2
              WHERE id = ?1",
             params![session_id, ended_at, exit_code, status, masked_secret_count],
         )?;
         Ok(())
+    }
+
+    /// Sarmalayicisi oldurulmus (heartbeat'i kesilmis) `running` oturumlari `aborted` yapar.
+    pub fn mark_stale_sessions(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, COALESCE(heartbeat_at, started_at) FROM sessions WHERE status = 'running'",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let cutoff = Utc::now() - Duration::seconds(STALE_AFTER_SECS);
+        let mut marked = 0;
+        for (id, beat) in rows {
+            let stale = DateTime::parse_from_rfc3339(&beat)
+                .map(|t| t.with_timezone(&Utc) < cutoff)
+                .unwrap_or(true);
+            if stale {
+                let now = Utc::now().to_rfc3339();
+                self.conn.execute(
+                    "UPDATE sessions SET status = 'aborted', ended_at = COALESCE(ended_at, ?2) WHERE id = ?1 AND status = 'running'",
+                    params![id, now],
+                )?;
+                let seq = self.next_event_seq(&id)?;
+                self.append_event(
+                    &id,
+                    seq,
+                    &now,
+                    "system",
+                    "Sarmalayici beklenmedik sekilde sonlandi (kapatildi veya olduruldu); dosya farklari kaydedilemedi.",
+                    true,
+                )?;
+                marked += 1;
+            }
+        }
+        Ok(marked)
     }
 
     pub fn append_event(
@@ -228,64 +364,32 @@ impl Database {
     pub fn get_session(&self, session_id: &str) -> Result<SessionRecord> {
         self.conn
             .query_row(
-                "SELECT id, agent_profile, command, cwd, started_at, ended_at, exit_code, status, masked_secret_count
-                 FROM sessions WHERE id = ?1",
+                &format!("SELECT {SESSION_COLS} FROM sessions s WHERE s.id = ?1"),
                 params![session_id],
-                |row| {
-                    Ok(SessionRecord {
-                        id: row.get(0)?,
-                        agent_profile: row.get(1)?,
-                        command: row.get(2)?,
-                        cwd: row.get(3)?,
-                        started_at: row.get(4)?,
-                        ended_at: row.get(5)?,
-                        exit_code: row.get(6)?,
-                        status: row.get(7)?,
-                        masked_secret_count: row.get(8)?,
-                    })
-                },
+                session_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| AgentFlightError::NotFound(format!("Oturum: {}", session_id)))
+    }
+
+    pub fn get_session_summary(&self, session_id: &str) -> Result<SessionSummary> {
+        self.conn
+            .query_row(
+                &format!("SELECT {SESSION_COLS}, {SUMMARY_COUNTS} FROM sessions s WHERE s.id = ?1"),
+                params![session_id],
+                summary_from_row,
             )
             .optional()?
             .ok_or_else(|| AgentFlightError::NotFound(format!("Oturum: {}", session_id)))
     }
 
     pub fn list_sessions(&self, limit: i64) -> Result<Vec<SessionSummary>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT
-                s.id, s.agent_profile, s.command, s.cwd, s.started_at, s.ended_at,
-                s.exit_code, s.status, s.masked_secret_count,
-                (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id) AS event_count,
-                (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id AND e.is_error = 1) AS error_count,
-                (SELECT COUNT(*) FROM file_changes f WHERE f.session_id = s.id) AS file_change_count
-             FROM sessions s
-             ORDER BY s.started_at DESC
-             LIMIT ?1",
-        )?;
-
-        let rows = stmt.query_map(params![limit], |row| {
-            Ok(SessionSummary {
-                session: SessionRecord {
-                    id: row.get(0)?,
-                    agent_profile: row.get(1)?,
-                    command: row.get(2)?,
-                    cwd: row.get(3)?,
-                    started_at: row.get(4)?,
-                    ended_at: row.get(5)?,
-                    exit_code: row.get(6)?,
-                    status: row.get(7)?,
-                    masked_secret_count: row.get(8)?,
-                },
-                event_count: row.get(9)?,
-                error_count: row.get(10)?,
-                file_change_count: row.get(11)?,
-            })
-        })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.mark_stale_sessions()?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLS}, {SUMMARY_COUNTS} FROM sessions s ORDER BY s.started_at DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit], summary_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn list_events(&self, session_id: &str) -> Result<Vec<EventRecord>> {
@@ -293,7 +397,6 @@ impl Database {
             "SELECT id, session_id, seq, timestamp, kind, content, is_error
              FROM events WHERE session_id = ?1 ORDER BY seq ASC, id ASC",
         )?;
-
         let rows = stmt.query_map(params![session_id], |row| {
             Ok(EventRecord {
                 id: row.get(0)?,
@@ -305,80 +408,212 @@ impl Database {
                 is_error: row.get::<_, i32>(6)? != 0,
             })
         })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn list_file_changes(&self, session_id: &str) -> Result<Vec<FileChangeRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, session_id, timestamp, rel_path, change_type,
-                    before_content, after_content, before_hash, after_hash,
-                    is_binary, has_masked_secrets, size_bytes, rolled_back
-             FROM file_changes WHERE session_id = ?1 ORDER BY rel_path ASC",
-        )?;
-
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok(FileChangeRecord {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                timestamp: row.get(2)?,
-                rel_path: row.get(3)?,
-                change_type: row.get(4)?,
-                before_content: row.get(5)?,
-                after_content: row.get(6)?,
-                before_hash: row.get(7)?,
-                after_hash: row.get(8)?,
-                is_binary: row.get::<_, i32>(9)? != 0,
-                has_masked_secrets: row.get::<_, i32>(10)? != 0,
-                size_bytes: row.get(11)?,
-                rolled_back: row.get::<_, i32>(12)? != 0,
-            })
-        })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {FILE_CHANGE_COLS} FROM file_changes WHERE session_id = ?1 ORDER BY rel_path ASC"
+        ))?;
+        let rows = stmt.query_map(params![session_id], file_change_from_row)?;
+        let mut out: Vec<FileChangeRecord> = rows.collect::<rusqlite::Result<_>>()?;
+        for fc in &mut out {
+            fc.restorable = self.is_restorable(fc);
         }
         Ok(out)
     }
 
     pub fn get_file_change(&self, change_id: i64) -> Result<FileChangeRecord> {
-        self.conn
+        let mut fc = self
+            .conn
             .query_row(
-                "SELECT id, session_id, timestamp, rel_path, change_type,
-                        before_content, after_content, before_hash, after_hash,
-                        is_binary, has_masked_secrets, size_bytes, rolled_back
-                 FROM file_changes WHERE id = ?1",
+                &format!("SELECT {FILE_CHANGE_COLS} FROM file_changes WHERE id = ?1"),
                 params![change_id],
-                |row| {
-                    Ok(FileChangeRecord {
-                        id: row.get(0)?,
-                        session_id: row.get(1)?,
-                        timestamp: row.get(2)?,
-                        rel_path: row.get(3)?,
-                        change_type: row.get(4)?,
-                        before_content: row.get(5)?,
-                        after_content: row.get(6)?,
-                        before_hash: row.get(7)?,
-                        after_hash: row.get(8)?,
-                        is_binary: row.get::<_, i32>(9)? != 0,
-                        has_masked_secrets: row.get::<_, i32>(10)? != 0,
-                        size_bytes: row.get(11)?,
-                        rolled_back: row.get::<_, i32>(12)? != 0,
-                    })
-                },
+                file_change_from_row,
             )
             .optional()?
-            .ok_or_else(|| AgentFlightError::NotFound(format!("Dosya degisikligi: {}", change_id)))
+            .ok_or_else(|| AgentFlightError::NotFound(format!("Dosya degisikligi: {}", change_id)))?;
+        fc.restorable = self.is_restorable(&fc);
+        Ok(fc)
+    }
+
+    /// Geri alma birebir yapilabilir mi: olusturulan dosya silinebilir; digerleri icin
+    /// ham bayt yedegi ya da (eski kayitlarda) maskesiz metin gerekir.
+    pub fn is_restorable(&self, fc: &FileChangeRecord) -> bool {
+        match fc.change_type.as_str() {
+            "created" => true,
+            _ => {
+                let has_blob = fc.before_hash.as_deref().is_some_and(|h| self.has_blob(h));
+                has_blob
+                    || (!fc.is_binary && !fc.has_masked_secrets && fc.before_content.is_some())
+            }
+        }
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        self.gc_blobs()?;
         Ok(())
+    }
+
+    /// `cutoff`'tan once baslamis, calismayan oturumlari siler. Silinen oturum sayisini dondurur.
+    pub fn prune_sessions_before(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, started_at FROM sessions WHERE status != 'running'")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut removed = 0;
+        for (id, started) in rows {
+            let old = DateTime::parse_from_rfc3339(&started)
+                .map(|t| t.with_timezone(&Utc) < cutoff)
+                .unwrap_or(false);
+            if old {
+                self.conn
+                    .execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.gc_blobs()?;
+            self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        Ok(removed)
+    }
+
+    // ---- Ham bayt yedekleri (rollback icin, SQLite disinda) ----
+
+    fn blob_path(&self, hash: &str) -> Option<PathBuf> {
+        if !is_sha256_hex(hash) {
+            return None;
+        }
+        self.blob_dir
+            .as_ref()
+            .map(|d| d.join(&hash[..2]).join(hash))
+    }
+
+    pub fn has_blob(&self, hash: &str) -> bool {
+        self.blob_path(hash).is_some_and(|p| p.is_file())
+    }
+
+    /// Icerik adresli yedek yazar; ayni icerik bir kez saklanir.
+    pub fn store_blob(&self, hash: &str, bytes: &[u8]) -> Result<bool> {
+        let Some(path) = self.blob_path(hash) else {
+            return Ok(false);
+        };
+        if path.is_file() {
+            return Ok(true);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)?;
+        Ok(true)
+    }
+
+    pub fn read_blob(&self, hash: &str) -> Result<Option<Vec<u8>>> {
+        match self.blob_path(hash) {
+            Some(p) if p.is_file() => Ok(Some(fs::read(p)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Hicbir kaydin referans vermedigi yedekleri siler.
+    pub fn gc_blobs(&self) -> Result<usize> {
+        let Some(dir) = self.blob_dir.as_ref().filter(|d| d.is_dir()) else {
+            return Ok(0);
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT before_hash FROM file_changes WHERE before_hash IS NOT NULL")?;
+        let referenced: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let mut removed = 0;
+        for shard in fs::read_dir(dir)?.flatten() {
+            if !shard.path().is_dir() {
+                continue;
+            }
+            for blob in fs::read_dir(shard.path())?.flatten() {
+                let name = blob.file_name().to_string_lossy().into_owned();
+                if !referenced.contains(&name) && fs::remove_file(blob.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, started_at: &str, status: &str) -> SessionRecord {
+        SessionRecord {
+            id: id.into(),
+            agent_profile: "custom".into(),
+            command: "x".into(),
+            cwd: ".".into(),
+            started_at: started_at.into(),
+            ended_at: None,
+            exit_code: None,
+            status: status.into(),
+            masked_secret_count: 0,
+        }
+    }
+
+    #[test]
+    fn stale_running_sessions_become_aborted() {
+        let db = Database::open_in_memory().unwrap();
+        let old = (Utc::now() - Duration::seconds(120)).to_rfc3339();
+        db.create_session(&session("eski", &old, "running")).unwrap();
+        db.create_session(&session("taze", &Utc::now().to_rfc3339(), "running"))
+            .unwrap();
+
+        let list = db.list_sessions(10).unwrap();
+        let status = |id: &str| {
+            list.iter()
+                .find(|s| s.session.id == id)
+                .unwrap()
+                .session
+                .status
+                .clone()
+        };
+        assert_eq!(status("eski"), "aborted");
+        assert_eq!(status("taze"), "running");
+    }
+
+    #[test]
+    fn summary_works_for_any_session_and_prune_keeps_recent() {
+        let db = Database::open_in_memory().unwrap();
+        let old = (Utc::now() - Duration::days(40)).to_rfc3339();
+        db.create_session(&session("eski", &old, "completed")).unwrap();
+        db.create_session(&session("yeni", &Utc::now().to_rfc3339(), "completed"))
+            .unwrap();
+        assert_eq!(db.get_session_summary("eski").unwrap().session.id, "eski");
+
+        let removed = db.prune_sessions_before(Utc::now() - Duration::days(30)).unwrap();
+        assert_eq!(removed, 1);
+        assert!(db.get_session("eski").is_err());
+        assert!(db.get_session("yeni").is_ok());
+    }
+
+    #[test]
+    fn blobs_reject_non_hash_keys_and_gc_unreferenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("a.db")).unwrap();
+        assert!(!db.store_blob("../../kotu", b"x").unwrap());
+
+        let h = "a".repeat(64);
+        assert!(db.store_blob(&h, b"ham").unwrap());
+        assert_eq!(db.read_blob(&h).unwrap().as_deref(), Some(&b"ham"[..]));
+        assert_eq!(db.gc_blobs().unwrap(), 1);
+        assert!(!db.has_blob(&h));
     }
 }

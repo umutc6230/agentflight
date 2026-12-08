@@ -51,10 +51,10 @@ fn rules() -> &'static Vec<SecretRule> {
                 "URL_CREDENTIAL",
                 r"(?i)((?:postgres|postgresql|mysql|mongodb|redis|amqp|https?)://[^:\s/@]+:)([^@\s/]+)(@)",
             ),
-            // .env / config satirlarindaki sir atamalari
+            // .env / YAML / JSON / config icindeki sir atamalari (anahtar adi sir gibi gorunuyorsa)
             (
-                "ENV_SECRET",
-                r#"(?im)^(\s*(?:export\s+)?[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY)[A-Z0-9_]*\s*[:=]\s*["']?)([^\s"'\r\n#]{6,})(["']?)"#,
+                "SECRET_VALUE",
+                r#"(?i)((?:\bexport\s+)?["']?[A-Za-z0-9_\-\.]*(?:api[_\-]?key|secret|token|password|passwd|pwd|private[_\-]?key|access[_\-]?key|auth[_\-]?key|credential)[A-Za-z0-9_\-]*["']?\s*[:=]\s*["']?)([^\s"',;}\]\r\n#]{6,})(["']?)"#,
             ),
         ];
 
@@ -96,15 +96,16 @@ pub fn mask_secrets(input: &str) -> MaskResult {
                     format!("{}[MASKED:PASSWORD]{}", &caps[1], &caps[3])
                 })
                 .into_owned(),
-            "ENV_SECRET" => rule
+            "SECRET_VALUE" => rule
                 .regex
                 .replace_all(&current, |caps: &regex::Captures| {
                     let val = &caps[2];
-                    if val.starts_with("[MASKED:") {
+                    // Zaten maskelenmis veya tamamen sayisal degerler (max_tokens: 100000 gibi) sir degildir
+                    if val.starts_with("[MASKED:") || val.chars().all(|c| c.is_ascii_digit()) {
                         return caps[0].to_string();
                     }
                     rule_hits += 1;
-                    format!("{}[MASKED:ENV_SECRET]{}", &caps[1], &caps[3])
+                    format!("{}[MASKED:SECRET_VALUE]{}", &caps[1], &caps[3])
                 })
                 .into_owned(),
             label => rule
@@ -128,6 +129,43 @@ pub fn mask_secrets(input: &str) -> MaskResult {
     }
 }
 
+/// Akan ciktiyi satir satir maskeler; satirlara bolunmus PEM ozel anahtarlarini da yakalar.
+#[derive(Debug, Default)]
+pub struct LineMasker {
+    in_private_key: bool,
+}
+
+impl LineMasker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mask_line(&mut self, line: &str) -> MaskResult {
+        let upper = line.to_ascii_uppercase();
+        let has_begin = upper.contains("-----BEGIN") && upper.contains("PRIVATE KEY-----");
+        let has_end = upper.contains("-----END") && upper.contains("PRIVATE KEY-----");
+
+        if self.in_private_key {
+            if has_end {
+                self.in_private_key = false;
+            }
+            // Anahtar govdesi hicbir sekilde kaydedilmez
+            return MaskResult {
+                text: "[MASKED:PRIVATE_KEY]".to_string(),
+                count: 0,
+            };
+        }
+        if has_begin && !has_end {
+            self.in_private_key = true;
+            return MaskResult {
+                text: "[MASKED:PRIVATE_KEY]".to_string(),
+                count: 1,
+            };
+        }
+        mask_secrets(line)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +183,42 @@ mod tests {
         assert!(!res.text.contains("supersecretpass"));
         assert!(!res.text.contains("ghp_abcdefghijklmnopqrstuvwxyz"));
         assert!(res.text.contains("[MASKED:"));
+    }
+
+    #[test]
+    fn masks_json_yaml_and_lowercase_assignments() {
+        let res = mask_secrets(r#"{"apiKey": "abcd1234efgh5678ijkl", "password": "hunter2hunter2"}"#);
+        assert_eq!(res.count, 2, "{}", res.text);
+        assert!(!res.text.contains("abcd1234efgh"));
+        assert!(!res.text.contains("hunter2hunter2"));
+
+        let yaml = mask_secrets("  client_secret: s3cr3tValue99");
+        assert_eq!(yaml.count, 1);
+        assert!(!yaml.text.contains("s3cr3tValue99"));
+    }
+
+    #[test]
+    fn numeric_values_are_not_secrets() {
+        let res = mask_secrets("max_tokens: 100000");
+        assert_eq!(res.count, 0);
+        assert_eq!(res.text, "max_tokens: 100000");
+    }
+
+    #[test]
+    fn line_masker_hides_multiline_private_key() {
+        let mut m = LineMasker::new();
+        let lines = [
+            "anahtar:",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+            "dGVzdGtleWJvZHk=",
+            "-----END RSA PRIVATE KEY-----",
+            "bitti",
+        ];
+        let out: Vec<String> = lines.iter().map(|l| m.mask_line(l).text).collect();
+        assert_eq!(out[0], "anahtar:");
+        assert!(out[1..5].iter().all(|l| l == "[MASKED:PRIVATE_KEY]"));
+        assert_eq!(out[5], "bitti");
     }
 
     #[test]

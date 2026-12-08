@@ -38,7 +38,7 @@ fn end_to_end_wrap_mask_diff_and_safe_rollback() {
             profile: "claude".to_string(),
             command: cmd,
             cwd: workdir.clone(),
-            echo_to_stdio: false,
+            ..Default::default()
         },
     )
     .expect("komut calismali");
