@@ -85,11 +85,11 @@ pub fn resolve_program(name: &str, cwd: &Path) -> Option<PathBuf> {
         return candidate_with_exts(&full);
     }
 
-    let mut dirs = vec![cwd.to_path_buf()];
-    if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path));
-    }
-    dirs.iter().find_map(|d| candidate_with_exts(&d.join(name)))
+    // Ciplak ad calisma klasorunde aranmaz: ajanin yazdigi sahte `claude.exe` calismasin.
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .find_map(|d| candidate_with_exts(&d.join(name)))
 }
 
 #[cfg(test)]
@@ -124,5 +124,13 @@ mod tests {
         let ps = resolve_program("powershell", &cwd).expect("powershell bulunmali");
         assert!(ps.to_string_lossy().to_ascii_lowercase().ends_with(".exe"));
         assert!(resolve_program("kesinlikle-olmayan-program-xyz", &cwd).is_none());
+    }
+
+    #[test]
+    fn bare_name_is_not_resolved_from_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sahte-ajan-xyz.exe"), b"x").unwrap();
+        assert!(resolve_program("sahte-ajan-xyz", dir.path()).is_none());
+        assert!(resolve_program("./sahte-ajan-xyz.exe", dir.path()).is_some());
     }
 }
