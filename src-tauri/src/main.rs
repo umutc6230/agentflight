@@ -5,7 +5,7 @@ use agentflight_core::{
     run_wrapped_command, split_command_line, AgentProfile, BuiltinProfile, Database, DiffLine,
     EventRecord, FileChangeRecord, RunOptions, RunResult, SessionSummary,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,6 +110,47 @@ fn hide_window(window: WebviewWindow) {
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     app.exit(0);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppSettings {
+    theme: String,
+    language: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: "system".to_string(),
+            language: "system".to_string(),
+        }
+    }
+}
+
+fn settings_file_path() -> PathBuf {
+    let db = default_db_path();
+    db.parent()
+        .map(|p| p.join("settings.json"))
+        .unwrap_or_else(|| PathBuf::from("data/settings.json"))
+}
+
+#[tauri::command]
+fn get_settings() -> AppSettings {
+    let path = settings_file_path();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_settings(settings: AppSettings) -> Result<(), String> {
+    let path = settings_file_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -355,6 +396,8 @@ fn main() {
             toggle_pin_window,
             hide_window,
             quit_app,
+            get_settings,
+            save_settings,
             get_db_path,
             list_profiles,
             list_sessions,

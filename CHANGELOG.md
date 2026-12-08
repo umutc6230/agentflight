@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Sessions older than the latest 200 can be opened again; the error counter no longer flags "0 failed" or treats every stderr line as an error.
 - Windows commands are resolved via `PATH`/`PATHEXT` and started directly (no `cmd /C` quoting issues); child processes no longer open a console window from the GUI.
 - Snapshots honour `.gitignore` (while always tracking `.env*`), never record AgentFlight's own database, and cap memory use on very large folders.
+- A bare program name (for example `claude`) is resolved only through `PATH`, never from the workspace folder, so an agent cannot plant a fake `claude.exe` there.
 - A non-zero agent exit code never maps to a successful CLI exit code.
 
 ### Added

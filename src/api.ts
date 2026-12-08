@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import type { AppSettings } from "./i18n";
 import type {
   AgentProfile,
   DiffLine,
@@ -316,4 +317,34 @@ export async function hideWindow(): Promise<void> {
 export async function quitApp(): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("quit_app");
+}
+
+const SETTINGS_KEY = "agentflight_settings";
+
+export async function getSettings(): Promise<AppSettings> {
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<AppSettings>("get_settings");
+    } catch {
+      // fall through
+    }
+  }
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (raw) return JSON.parse(raw) as AppSettings;
+  } catch {
+    // ignore
+  }
+  return { theme: "system", language: "system" };
+}
+
+export async function saveSettings(settings: AppSettings): Promise<void> {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore
+  }
+  if (isTauriRuntime()) {
+    await invoke<void>("save_settings", { settings });
+  }
 }

@@ -19,6 +19,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Settings,
   ShieldAlert,
   Square,
   ShieldCheck,
@@ -33,6 +34,7 @@ import {
   getDbPath,
   getFileDiff,
   getSessionDetail,
+  getSettings,
   hideWindow,
   listProfiles,
   listSessions,
@@ -42,12 +44,26 @@ import {
   rollbackEntireSession,
   rollbackSingleFile,
   runningFlights,
+  saveSettings,
   startFlight,
   stopFlight,
   toggleExpandWindow,
   togglePinWindow,
 } from "./api";
-import { AboutModal, ConfirmModal, ConfirmRollbackModal, NewFlightModal } from "./components/Modals";
+import {
+  AboutModal,
+  ConfirmModal,
+  ConfirmRollbackModal,
+  NewFlightModal,
+  SettingsModal,
+} from "./components/Modals";
+import {
+  getDict,
+  resolveLanguage,
+  resolveTheme,
+  type AppSettings,
+  type ResolvedLanguage,
+} from "./i18n";
 import type {
   AgentProfile,
   DiffLine,
@@ -64,10 +80,10 @@ interface Toast {
   message: string;
 }
 
-function formatTime(iso: string): string {
+function formatTime(iso: string, lang: ResolvedLanguage): string {
   try {
     const d = new Date(iso);
-    return d.toLocaleTimeString("tr-TR", {
+    return d.toLocaleTimeString(lang === "tr" ? "tr-TR" : "en-US", {
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
@@ -80,38 +96,41 @@ function formatTime(iso: string): string {
 function profileBadgeStyle(profile: string): string {
   switch (profile) {
     case "claude":
-      return "bg-amber-500/15 text-amber-300 border-amber-500/30";
+      return "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30";
     case "codex":
-      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
+      return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30";
     case "opencode":
-      return "bg-indigo-500/15 text-indigo-300 border-indigo-500/30";
+      return "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30";
     default:
-      return "bg-slate-700/40 text-slate-300 border-slate-600/40";
+      return "bg-slate-200 dark:bg-slate-700/40 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-600/40";
   }
 }
 
-function StatusIcon({ status }: { status: string }) {
+function StatusIcon({ status, label }: { status: string; label: string }) {
   switch (status) {
     case "completed":
-      return <CheckCircle2 aria-label="Tamamlandi" className="h-3.5 w-3.5 text-emerald-400" />;
+      return <CheckCircle2 aria-label={label} className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />;
     case "failed":
-      return <XCircle aria-label="Basarisiz" className="h-3.5 w-3.5 text-rose-400" />;
+      return <XCircle aria-label={label} className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400" />;
     case "interrupted":
-      return <Square aria-label="Durduruldu" className="h-3 w-3 text-amber-400" />;
+      return <Square aria-label={label} className="h-3 w-3 text-amber-500 dark:text-amber-400" />;
     case "aborted":
-      return <Ban aria-label="Yarim kaldi" className="h-3.5 w-3.5 text-slate-400" />;
+      return <Ban aria-label={label} className="h-3.5 w-3.5 text-slate-400" />;
     default:
-      return <Activity aria-label="Calisiyor" className="h-3.5 w-3.5 animate-pulse text-sky-400" />;
+      return <Activity aria-label={label} className="h-3.5 w-3.5 animate-pulse text-sky-500 dark:text-sky-400" />;
   }
 }
 
-const STATUS_LABEL: Record<string, string> = {
-  running: "Calisiyor",
-  completed: "Tamamlandi",
-  failed: "Basarisiz",
-  interrupted: "Durduruldu",
-  aborted: "Yarim kaldi",
-};
+function statusText(t: ReturnType<typeof getDict>, status: string): string {
+  const labels: Record<string, string> = {
+    running: t.statusRunning,
+    completed: t.statusCompleted,
+    failed: t.statusFailed,
+    interrupted: t.statusInterrupted,
+    aborted: t.statusAborted,
+  };
+  return labels[status] ?? status;
+}
 
 function renderMaskedContent(text: string): React.ReactNode {
   const parts = text.split(/(\[MASKED:[A-Z0-9_]+\])/g);
@@ -119,7 +138,7 @@ function renderMaskedContent(text: string): React.ReactNode {
     part.startsWith("[MASKED:") && part.endsWith("]") ? (
       <span
         key={idx}
-        className="mx-0.5 inline-flex items-center rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300 border border-amber-500/30"
+        className="mx-0.5 inline-flex items-center rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:text-amber-300 border border-amber-500/30"
       >
         {part}
       </span>
@@ -130,6 +149,21 @@ function renderMaskedContent(text: string): React.ReactNode {
 }
 
 export default function App() {
+  const [settings, setSettings] = useState<AppSettings>({
+    theme: "system",
+    language: "system",
+  });
+  const [systemDark, setSystemDark] = useState(() => resolveTheme("system") === "dark");
+
+  const resolvedTheme: "dark" | "light" =
+    settings.theme === "system" ? (systemDark ? "dark" : "light") : settings.theme;
+  const resolvedLang: ResolvedLanguage = resolveLanguage(settings.language);
+  const t = getDict(resolvedLang);
+  const statusLabel = (status: string) => statusText(t, status);
+  // Bir kez kurulan olay dinleyicileri guncel dili buradan okur
+  const tRef = useRef(t);
+  tRef.current = t;
+
   const [profiles, setProfiles] = useState<AgentProfile[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -151,6 +185,7 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [newFlightOpen, setNewFlightOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [rollbackTarget, setRollbackTarget] = useState<
     | { mode: "file"; change: FileChangeRecord }
@@ -168,6 +203,31 @@ export default function App() {
 
   const isCompactLayout = !isExpanded && windowWidth < 720;
 
+  // Sistem temasini canli dinle
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // HTML sinifina .dark uygula
+  useEffect(() => {
+    const root = document.documentElement;
+    if (resolvedTheme === "dark") {
+      root.classList.add("dark");
+    } else {
+      root.classList.remove("dark");
+    }
+    root.lang = resolvedLang;
+  }, [resolvedTheme, resolvedLang]);
+
+  // Ayarlari yukle
+  useEffect(() => {
+    getSettings().then(setSettings).catch(() => {});
+  }, []);
+
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
     window.addEventListener("resize", onResize);
@@ -181,6 +241,15 @@ export default function App() {
       setToast((prev) => (prev?.id === id ? null : prev));
     }, 4500);
   }, []);
+
+  const handleSettingsChange = async (next: AppSettings) => {
+    setSettings(next);
+    try {
+      await saveSettings(next);
+    } catch {
+      // ignore
+    }
+  };
 
   const refreshSessions = useCallback(
     async (keepSelection = true) => {
@@ -204,7 +273,7 @@ export default function App() {
           setDetail(null);
         }
       } catch (err) {
-        showToast("error", `Oturumlar yuklenemedi: ${String(err)}`);
+        showToast("error", String(err));
       } finally {
         setLoading(false);
       }
@@ -232,7 +301,7 @@ export default function App() {
           setDiffLines([]);
         }
       } catch (err) {
-        showToast("error", `Oturum detayi okunamadi: ${String(err)}`);
+        showToast("error", String(err));
       }
     },
     [showToast]
@@ -261,13 +330,14 @@ export default function App() {
         next.delete(f.session_id);
         return next;
       });
+      const tt = tRef.current;
       if (f.error) {
-        showToast("error", `Ucus hatasi: ${f.error}`);
+        showToast("error", `${tt.flightError}: ${f.error}`);
       } else if (f.result) {
         const r = f.result;
         showToast(
           r.status === "completed" ? "success" : "info",
-          `Ucus bitti (${STATUS_LABEL[r.status] ?? r.status}). ${r.file_change_count} dosya, ${r.masked_secret_count} sir maskelendi.`
+          `${tt.flightDonePrefix} (${statusText(tt, r.status)}). ${r.file_change_count} ${tt.fileChangesWord}, ${r.masked_secret_count} ${tt.secretsMaskedWord}.`
         );
       }
       refreshSessions(true);
@@ -299,6 +369,7 @@ export default function App() {
   const selectedIsRunning =
     !!detail &&
     (running.has(detail.summary.session.id) || detail.summary.session.status === "running");
+  const selectedStatus = selectedIsRunning ? "running" : detail?.summary.session.status ?? "";
 
   // Calisan oturumun gunlugu en alta kayar
   useEffect(() => {
@@ -340,7 +411,7 @@ export default function App() {
   const handleTogglePin = async () => {
     const next = await togglePinWindow();
     setIsPinned(next);
-    showToast("info", next ? "Panel sabitlendi (disari tiklayinca kapanmaz)." : "Sabitleme kaldirildi.");
+    showToast("info", next ? t.pinnedToast : t.unpinnedToast);
   };
 
   const handleSelectSession = (sessionId: string) => {
@@ -356,7 +427,7 @@ export default function App() {
       const sessionId = await startFlight(profile, command, cwd);
       setRunning((prev) => new Set(prev).add(sessionId));
       setNewFlightOpen(false);
-      showToast("info", "Ucus basladi; cikti canli olarak kaydediliyor.");
+      showToast("info", t.flightStarted);
       await refreshSessions(true);
       setActiveTab("logs");
       setSelectedId(sessionId);
@@ -373,7 +444,7 @@ export default function App() {
   const handleStopFlight = async (sessionId: string) => {
     try {
       const stopped = await stopFlight(sessionId);
-      showToast("info", stopped ? "Durdurma istegi gonderildi." : "Bu ucus bu pencereden baslatilmadi; terminalden Ctrl+C ile durdurun.");
+      showToast("info", stopped ? t.stopSent : t.stopNotOwned);
     } catch (err) {
       showToast("error", String(err));
     }
@@ -382,7 +453,7 @@ export default function App() {
   const handleExport = async (sessionId: string, format: "md" | "json") => {
     try {
       const path = await exportSessionFile(sessionId, format);
-      showToast("success", `Disari aktarildi: ${path}`);
+      showToast("success", `${t.exportedTo}: ${path}`);
     } catch (err) {
       showToast("error", String(err));
     }
@@ -394,10 +465,10 @@ export default function App() {
     try {
       if (rollbackTarget.mode === "file") {
         await rollbackSingleFile(rollbackTarget.change.id, force);
-        showToast("success", `Dosya guvenle geri alindi: ${rollbackTarget.change.rel_path}`);
+        showToast("success", `${t.fileRolledBackToast}: ${rollbackTarget.change.rel_path}`);
       } else {
         const count = await rollbackEntireSession(rollbackTarget.sessionId, force);
-        showToast("success", `${count} dosya degisikligi guvenle geri alindi.`);
+        showToast("success", `${count} ${t.sessionRolledBackToast}`);
       }
       setRollbackTarget(null);
       if (selectedId) {
@@ -415,7 +486,7 @@ export default function App() {
     setBusyAction(true);
     try {
       await deleteSession(sessionId);
-      showToast("info", "Oturum kaydi silindi.");
+      showToast("info", t.sessionDeleted);
       setDeleteTarget(null);
       await refreshSessions(false);
     } catch (err) {
@@ -429,11 +500,11 @@ export default function App() {
   const showDetailPane = !isCompactLayout || compactView === "detail";
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-[#090d14] text-slate-100 shadow-2xl">
+    <div className="flex h-screen flex-col overflow-hidden rounded-xl border border-slate-300 dark:border-slate-700/80 bg-slate-50 dark:bg-[#090d14] text-slate-900 dark:text-slate-100 shadow-2xl">
       {/* Ust Bar (Suruklenebilir) */}
       <header
         data-tauri-drag-region
-        className="flex h-12 shrink-0 select-none items-center justify-between border-b border-slate-800/90 bg-[#0c111b] px-3"
+        className="flex h-12 shrink-0 select-none items-center justify-between border-b border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0c111b] px-3"
       >
         <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-amber-400 to-orange-600 text-slate-950 shadow-md shadow-amber-500/20">
@@ -441,60 +512,69 @@ export default function App() {
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <h1 className="text-xs font-bold tracking-tight text-slate-100">AgentFlight</h1>
-              <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-amber-300">
-                Kara Kutu
+              <h1 className="text-xs font-bold tracking-tight text-slate-900 dark:text-slate-100">
+                AgentFlight
+              </h1>
+              <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+                {t.badgeBlackBox}
               </span>
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5">
           <button
             onClick={() => setNewFlightOpen(true)}
-            title="Yeni Ucus Baslat"
-            className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
+            title={t.newFlight}
+            className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
           >
             <Play className="h-3 w-3" />
-            {!isCompactLayout && <span>Yeni Ucus</span>}
+            {!isCompactLayout && <span>{t.newFlight}</span>}
           </button>
           <button
             onClick={() => refreshSessions(true)}
             disabled={loading}
-            title="Yenile"
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            title={t.refresh}
+            className="rounded-lg p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           </button>
           <button
             onClick={handleTogglePin}
-            title={isPinned ? "Sabitlemeyi kaldir" : "Paneli sabitle"}
+            title={isPinned ? t.unpin : t.pin}
             className={`rounded-lg p-1.5 transition ${
               isPinned
-                ? "bg-amber-500/15 text-amber-300"
-                : "text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                : "text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
             }`}
           >
             <Pin className="h-3.5 w-3.5" />
           </button>
           <button
             onClick={handleToggleExpand}
-            title={isExpanded ? "Kompakt moda don" : "Tam pencereye genislet"}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            title={isExpanded ? t.compact : t.expand}
+            className="rounded-lg p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
           >
             {isExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
           </button>
           <button
+            onClick={() => setSettingsOpen(true)}
+            title={t.settings}
+            className="rounded-lg p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </button>
+          <button
             onClick={() => setAboutOpen(true)}
-            title="Hakkinda"
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            title={t.about}
+            className="rounded-lg p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
           >
             <Info className="h-3.5 w-3.5" />
           </button>
           <button
             onClick={() => hideWindow()}
-            title="Tepsiye gizle"
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
+            title={t.hideToTray}
+            className="rounded-lg p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-rose-600 dark:hover:text-rose-300"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -506,27 +586,27 @@ export default function App() {
         {/* Sol Panel: Oturum Listesi */}
         {showListPane && (
           <aside
-            className={`flex flex-col bg-[#0b1019] ${
-              isCompactLayout ? "w-full" : "w-80 shrink-0 border-r border-slate-800/90"
+            className={`flex flex-col bg-slate-100/70 dark:bg-[#0b1019] ${
+              isCompactLayout ? "w-full" : "w-80 shrink-0 border-r border-slate-200 dark:border-slate-800/90"
             }`}
           >
-            <div className="flex items-center justify-between border-b border-slate-800/80 px-3 py-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Ucus Kayitlari ({sessions.length})
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800/80 px-3 py-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                {t.flightsCount} ({sessions.length})
               </span>
-              <span className="inline-flex items-center gap-1 text-[10px] text-emerald-400">
+              <span className="inline-flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400">
                 <ShieldCheck className="h-3 w-3" />
-                Maskeleme Aktif
+                {t.maskingActive}
               </span>
             </div>
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
               {sessions.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-800 p-5 text-center text-xs text-slate-400">
-                  <Terminal className="mx-auto mb-2 h-6 w-6 text-slate-600" />
-                  Henuz kayitli ucus yok.
+                <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-800 p-5 text-center text-xs text-slate-500 dark:text-slate-400">
+                  <Terminal className="mx-auto mb-2 h-6 w-6 text-slate-400 dark:text-slate-600" />
+                  {t.noFlightsLine1}
                   <br />
-                  Yukaridan <strong>Yeni Ucus</strong> baslatin veya CLI kullanin.
+                  {t.noFlightsLine2}
                 </div>
               ) : (
                 sessions.map((item) => {
@@ -538,8 +618,8 @@ export default function App() {
                       onClick={() => handleSelectSession(s.id)}
                       className={`group cursor-pointer rounded-xl border p-2.5 transition ${
                         active
-                          ? "border-amber-500/50 bg-amber-500/10"
-                          : "border-slate-800/80 bg-slate-900/40 hover:border-slate-700 hover:bg-slate-900/80"
+                          ? "border-amber-500/60 bg-amber-500/10"
+                          : "border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/40 hover:border-slate-300 dark:hover:border-slate-700"
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -550,35 +630,38 @@ export default function App() {
                         >
                           {s.agent_profile}
                         </span>
-                        <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+                        <div className="flex items-center gap-1.5 text-[10px] text-slate-500 dark:text-slate-400">
                           <Clock className="h-3 w-3" />
-                          {formatTime(s.started_at)}
-                          <span title={STATUS_LABEL[s.status] ?? s.status}>
-                            <StatusIcon status={running.has(s.id) ? "running" : s.status} />
+                          {formatTime(s.started_at, resolvedLang)}
+                          <span title={statusLabel(s.status)}>
+                            <StatusIcon
+                              status={running.has(s.id) ? "running" : s.status}
+                              label={statusLabel(running.has(s.id) ? "running" : s.status)}
+                            />
                           </span>
                         </div>
                       </div>
 
-                      <p className="mt-1.5 line-clamp-2 font-mono text-[11px] text-slate-200">
+                      <p className="mt-1.5 line-clamp-2 font-mono text-[11px] text-slate-800 dark:text-slate-200">
                         {s.command}
                       </p>
 
-                      <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400">
+                      <div className="mt-2 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400">
                         <div className="flex items-center gap-2.5">
                           <span className="inline-flex items-center gap-1">
-                            <FileDiff className="h-3 w-3 text-sky-400" />
+                            <FileDiff className="h-3 w-3 text-sky-600 dark:text-sky-400" />
                             {item.file_change_count}
                           </span>
                           <span
                             className={`inline-flex items-center gap-1 ${
-                              item.error_count > 0 ? "text-rose-400 font-medium" : ""
+                              item.error_count > 0 ? "text-rose-600 dark:text-rose-400 font-medium" : ""
                             }`}
                           >
                             <AlertOctagon className="h-3 w-3" />
                             {item.error_count}
                           </span>
                           {s.masked_secret_count > 0 && (
-                            <span className="inline-flex items-center gap-1 text-amber-300">
+                            <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
                               <ShieldAlert className="h-3 w-3" />
                               {s.masked_secret_count}
                             </span>
@@ -590,9 +673,9 @@ export default function App() {
                             setDeleteTarget(s.id);
                           }}
                           disabled={running.has(s.id)}
-                          title="Kaydi sil"
-                          aria-label="Kaydi sil"
-                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400 transition disabled:hidden"
+                          title={t.deleteRecord}
+                          aria-label={t.deleteRecord}
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 rounded p-1 text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-rose-600 dark:hover:text-rose-400 transition disabled:hidden"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -607,25 +690,24 @@ export default function App() {
 
         {/* Sag Panel: Oturum Detayi */}
         {showDetailPane && (
-          <main className="flex min-w-0 flex-1 flex-col bg-[#090d14]">
+          <main className="flex min-w-0 flex-1 flex-col bg-slate-50 dark:bg-[#090d14]">
             {!detail ? (
-              <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-slate-400">
-                <Activity className="mb-3 h-9 w-9 text-slate-700" />
-                <p className="text-xs font-medium text-slate-300">Incelenecek bir ucus secin</p>
+              <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-slate-500 dark:text-slate-400">
+                <Activity className="mb-3 h-9 w-9 text-slate-300 dark:text-slate-700" />
+                <p className="text-xs font-medium">{t.selectFlight}</p>
               </div>
             ) : (
               <>
-                {/* Oturum Ozet Basligi */}
-                <div className="border-b border-slate-800/90 bg-[#0c111b]/80 px-3.5 py-2.5">
+                <div className="border-b border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0c111b]/80 px-3.5 py-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
                       {isCompactLayout && (
                         <button
                           onClick={() => setCompactView("list")}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-700"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 px-2 py-1 text-[11px] text-slate-700 dark:text-slate-300"
                         >
                           <ArrowLeft className="h-3 w-3" />
-                          Ucuslar
+                          {t.backToFlights}
                         </button>
                       )}
                       <span
@@ -635,7 +717,7 @@ export default function App() {
                       >
                         {detail.summary.session.agent_profile}
                       </span>
-                      <span className="font-mono text-[11px] text-slate-400">
+                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                         #{detail.summary.session.id.slice(0, 8)}
                       </span>
                     </div>
@@ -644,25 +726,25 @@ export default function App() {
                     {selectedIsRunning ? (
                       <button
                         onClick={() => handleStopFlight(detail.summary.session.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
                       >
                         <Square className="h-3 w-3" />
-                        Durdur
+                        {t.stop}
                       </button>
                     ) : (
                       <>
                         <button
                           onClick={() => handleExport(detail.summary.session.id, "md")}
-                          title="Markdown olarak disari aktar"
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-600"
+                          title={t.exportMd}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] text-slate-700 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-600"
                         >
                           <Download className="h-3 w-3" />
                           MD
                         </button>
                         <button
                           onClick={() => handleExport(detail.summary.session.id, "json")}
-                          title="JSON olarak disari aktar"
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-600"
+                          title={t.exportJson}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] text-slate-700 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-600"
                         >
                           <Download className="h-3 w-3" />
                           JSON
@@ -677,32 +759,31 @@ export default function App() {
                             sessionId: detail.summary.session.id,
                           })
                         }
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
                       >
                         <RotateCcw className="h-3 w-3" />
-                        Geri Al
+                        {isCompactLayout ? t.rollback : t.rollbackAll}
                       </button>
                     )}
                     </div>
                   </div>
 
-                  <div className="mt-1.5 flex items-center gap-2 text-[10px] text-slate-400">
-                    <StatusIcon status={selectedIsRunning ? "running" : detail.summary.session.status} />
+                  <div className="mt-1.5 flex items-center gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                    <StatusIcon status={selectedStatus} label={statusLabel(selectedStatus)} />
                     <span>
-                      {STATUS_LABEL[selectedIsRunning ? "running" : detail.summary.session.status] ??
-                        detail.summary.session.status}
+                      {statusLabel(selectedStatus)}
                       {detail.summary.session.exit_code !== null && !selectedIsRunning
-                        ? ` - cikis kodu ${detail.summary.session.exit_code}`
+                        ? ` - ${t.exitCode} ${detail.summary.session.exit_code}`
                         : ""}
                     </span>
                   </div>
 
-                  <div className="mt-1 truncate font-mono text-[11px] text-slate-100">
+                  <div className="mt-1 truncate font-mono text-[11px] text-slate-900 dark:text-slate-100">
                     $ {detail.summary.session.command}
                   </div>
                   {!isCompactLayout && (
-                    <div className="mt-1 flex items-center gap-1 truncate text-[11px] text-slate-400">
-                      <FolderOpen className="h-3 w-3 shrink-0 text-slate-500" />
+                    <div className="mt-1 flex items-center gap-1 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                      <FolderOpen className="h-3 w-3 shrink-0" />
                       {detail.summary.session.cwd}
                     </div>
                   )}
@@ -713,34 +794,34 @@ export default function App() {
                       onClick={() => setActiveTab("logs")}
                       className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                         activeTab === "logs"
-                          ? "bg-slate-800 text-amber-300"
-                          : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+                          ? "bg-slate-200 dark:bg-slate-800 text-amber-800 dark:text-amber-300"
+                          : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900"
                       }`}
                     >
                       <Terminal className="h-3 w-3" />
-                      Gunluk ({detail.events.length})
+                      {t.tabLogs} ({detail.events.length})
                     </button>
                     <button
                       onClick={() => setActiveTab("diff")}
                       className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                         activeTab === "diff"
-                          ? "bg-slate-800 text-amber-300"
-                          : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+                          ? "bg-slate-200 dark:bg-slate-800 text-amber-800 dark:text-amber-300"
+                          : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900"
                       }`}
                     >
                       <FileDiff className="h-3 w-3" />
-                      Fark ({detail.file_changes.length})
+                      {t.tabDiff} ({detail.file_changes.length})
                     </button>
                     <button
                       onClick={() => setActiveTab("errors")}
                       className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                         activeTab === "errors"
-                          ? "bg-slate-800 text-rose-300"
-                          : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+                          ? "bg-slate-200 dark:bg-slate-800 text-rose-700 dark:text-rose-300"
+                          : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900"
                       }`}
                     >
                       <AlertOctagon className="h-3 w-3" />
-                      Hata ({errorEvents.length})
+                      {t.tabErrors} ({errorEvents.length})
                     </button>
                   </div>
                 </div>
@@ -749,25 +830,25 @@ export default function App() {
                 <div className="min-h-0 flex-1 overflow-hidden">
                   {activeTab === "logs" && (
                     <div className="flex h-full flex-col">
-                      <div className="flex items-center gap-2 border-b border-slate-800/70 px-3 py-2">
+                      <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800/70 px-3 py-2">
                         <div className="relative flex-1">
-                          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
                           <input
                             type="text"
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
-                            placeholder="Gunluklerde ara..."
-                            className="w-full rounded-lg border border-slate-800 bg-slate-950/80 py-1 pl-8 pr-2.5 text-[11px] text-slate-200 outline-none focus:border-amber-500/60"
+                            placeholder={t.searchLogs}
+                            className="w-full rounded-lg border border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-950/80 py-1 pl-8 pr-2.5 text-[11px] text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500/60"
                           />
                         </div>
-                        <label className="flex shrink-0 cursor-pointer items-center gap-1 text-[11px] text-slate-400">
+                        <label className="flex shrink-0 cursor-pointer items-center gap-1 text-[11px] text-slate-600 dark:text-slate-400">
                           <input
                             type="checkbox"
                             checked={onlyErrors}
                             onChange={(e) => setOnlyErrors(e.target.checked)}
                             className="accent-rose-500"
                           />
-                          Hatalar
+                          {t.onlyErrors}
                         </label>
                       </div>
 
@@ -777,16 +858,16 @@ export default function App() {
                             key={ev.id}
                             className={`flex items-start gap-2 rounded-lg px-2 py-1.5 ${
                               ev.is_error
-                                ? "bg-rose-500/10 text-rose-200 border border-rose-500/20"
+                                ? "bg-rose-500/10 text-rose-800 dark:text-rose-200 border border-rose-500/25"
                                 : ev.kind === "file_change"
-                                ? "bg-sky-500/10 text-sky-200 border border-sky-500/20"
+                                ? "bg-sky-500/10 text-sky-800 dark:text-sky-200 border border-sky-500/25"
                                 : ev.kind === "command"
-                                ? "bg-amber-500/10 text-amber-200 border border-amber-500/20"
-                                : "hover:bg-slate-900/70 text-slate-300"
+                                ? "bg-amber-500/10 text-amber-900 dark:text-amber-200 border border-amber-500/25"
+                                : "hover:bg-slate-200/60 dark:hover:bg-slate-900/70 text-slate-700 dark:text-slate-300"
                             }`}
                           >
-                            <span className="shrink-0 text-[10px] text-slate-500 pt-0.5">
-                              {formatTime(ev.timestamp)}
+                            <span className="shrink-0 text-[10px] text-slate-400 dark:text-slate-500 pt-0.5">
+                              {formatTime(ev.timestamp, resolvedLang)}
                             </span>
                             <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
                               {renderMaskedContent(ev.content)}
@@ -803,13 +884,13 @@ export default function App() {
                       <div
                         className={`overflow-y-auto p-2 space-y-1 ${
                           isCompactLayout
-                            ? "max-h-36 shrink-0 border-b border-slate-800/80"
-                            : "w-64 shrink-0 border-r border-slate-800/80"
+                            ? "max-h-36 shrink-0 border-b border-slate-200 dark:border-slate-800/80"
+                            : "w-64 shrink-0 border-r border-slate-200 dark:border-slate-800/80"
                         }`}
                       >
                         {detail.file_changes.length === 0 ? (
                           <div className="p-3 text-center text-xs text-slate-500">
-                            Dosya degisikligi yok.
+                            {t.noFileChanges}
                           </div>
                         ) : (
                           detail.file_changes.map((fc) => {
@@ -820,29 +901,29 @@ export default function App() {
                                 onClick={() => setSelectedFile(fc)}
                                 className={`w-full rounded-lg border p-2 text-left transition ${
                                   active
-                                    ? "border-amber-500/50 bg-amber-500/10"
-                                    : "border-slate-800/70 bg-slate-900/40 hover:border-slate-700"
+                                    ? "border-amber-500/60 bg-amber-500/10"
+                                    : "border-slate-200 dark:border-slate-800/70 bg-white dark:bg-slate-900/40 hover:border-slate-300 dark:hover:border-slate-700"
                                 }`}
                               >
                                 <div className="flex items-center justify-between gap-2">
                                   <span
                                     className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
                                       fc.change_type === "created"
-                                        ? "bg-emerald-500/15 text-emerald-300"
+                                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                                         : fc.change_type === "deleted"
-                                        ? "bg-rose-500/15 text-rose-300"
-                                        : "bg-sky-500/15 text-sky-300"
+                                        ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                        : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
                                     }`}
                                   >
                                     {fc.change_type}
                                   </span>
                                   {fc.rolled_back && (
-                                    <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-slate-400">
-                                      Geri Alindi
+                                    <span className="rounded bg-slate-200 dark:bg-slate-800 px-1.5 py-0.5 text-[9px] text-slate-600 dark:text-slate-400">
+                                      {t.rolledBackBadge}
                                     </span>
                                   )}
                                 </div>
-                                <div className="mt-1 flex items-center gap-1 truncate font-mono text-[11px] text-slate-200">
+                                <div className="mt-1 flex items-center gap-1 truncate font-mono text-[11px] text-slate-800 dark:text-slate-200">
                                   <FileCode2 className="h-3 w-3 shrink-0 text-slate-400" />
                                   <span className="truncate">{fc.rel_path}</span>
                                 </div>
@@ -855,12 +936,12 @@ export default function App() {
                       <div className="flex min-w-0 flex-1 flex-col">
                         {!selectedFile ? (
                           <div className="flex flex-1 items-center justify-center text-xs text-slate-500">
-                            Farki gormek icin bir dosya secin.
+                            {t.selectFileForDiff}
                           </div>
                         ) : (
                           <>
-                            <div className="flex items-center justify-between border-b border-slate-800/80 px-3 py-2">
-                              <span className="truncate font-mono text-[11px] text-slate-200">
+                            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800/80 px-3 py-2">
+                              <span className="truncate font-mono text-[11px] text-slate-800 dark:text-slate-200">
                                 {selectedFile.rel_path}
                               </span>
                               {!selectedFile.rolled_back && selectedFile.restorable && !selectedIsRunning && (
@@ -868,23 +949,23 @@ export default function App() {
                                   onClick={() =>
                                     setRollbackTarget({ mode: "file", change: selectedFile })
                                   }
-                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20"
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
                                 >
                                   <RotateCcw className="h-3 w-3" />
-                                  Geri Al
+                                  {t.rollback}
                                 </button>
                               )}
                             </div>
 
-                            <div className="flex-1 overflow-auto bg-[#070a10] p-2.5 font-mono text-[11px]">
+                            <div className="flex-1 overflow-auto bg-white dark:bg-[#070a10] p-2.5 font-mono text-[11px]">
                               {!selectedFile.restorable && !selectedFile.rolled_back && (
-                                <div className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 font-sans text-[11px] text-amber-200">
-                                  Bu dosyanin ham yedegi yok (cok buyuk ya da eski kayit); otomatik geri alinamaz.
+                                <div className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 font-sans text-[11px] text-amber-800 dark:text-amber-200">
+                                  {t.noBackupWarning}
                                 </div>
                               )}
                               {selectedFile.is_binary ? (
-                                <div className="p-4 text-center text-slate-400">
-                                  Ikili veya buyuk dosya ({selectedFile.size_bytes.toLocaleString("tr-TR")} bayt); fark gosterilmiyor.
+                                <div className="p-4 text-center text-slate-500 dark:text-slate-400">
+                                  {t.binaryFile} ({selectedFile.size_bytes.toLocaleString(resolvedLang === "tr" ? "tr-TR" : "en-US")} {t.bytes}); {t.noDiffShown}.
                                 </div>
                               ) : (
                                 diffLines.map((line, idx) => (
@@ -892,16 +973,16 @@ export default function App() {
                                     key={idx}
                                     className={`flex whitespace-pre ${
                                       line.kind === "insert"
-                                        ? "bg-emerald-500/15 text-emerald-200"
+                                        ? "bg-emerald-500/15 text-emerald-900 dark:text-emerald-200"
                                         : line.kind === "delete"
-                                        ? "bg-rose-500/15 text-rose-200"
-                                        : "text-slate-400"
+                                        ? "bg-rose-500/15 text-rose-900 dark:text-rose-200"
+                                        : "text-slate-600 dark:text-slate-400"
                                     }`}
                                   >
-                                    <span className="w-7 shrink-0 select-none pr-1.5 text-right text-[10px] text-slate-600">
+                                    <span className="w-7 shrink-0 select-none pr-1.5 text-right text-[10px] text-slate-400 dark:text-slate-600">
                                       {line.old_line ?? ""}
                                     </span>
-                                    <span className="w-7 shrink-0 select-none pr-1.5 text-right text-[10px] text-slate-600">
+                                    <span className="w-7 shrink-0 select-none pr-1.5 text-right text-[10px] text-slate-400 dark:text-slate-600">
                                       {line.new_line ?? ""}
                                     </span>
                                     <span className="w-4 shrink-0 select-none text-center font-bold">
@@ -927,9 +1008,11 @@ export default function App() {
                   {activeTab === "errors" && (
                     <div className="h-full overflow-y-auto p-3.5">
                       {errorEvents.length === 0 ? (
-                        <div className="flex h-full flex-col items-center justify-center text-center text-slate-400">
+                        <div className="flex h-full flex-col items-center justify-center text-center text-slate-500 dark:text-slate-400">
                           <CheckCircle2 className="mb-2 h-7 w-7 text-emerald-500/80" />
-                          <p className="text-xs font-medium text-slate-200">Hata tespit edilmedi</p>
+                          <p className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                            {t.noErrorsFound}
+                          </p>
                         </div>
                       ) : (
                         <div className="relative border-l-2 border-rose-500/30 pl-4 space-y-3">
@@ -938,14 +1021,14 @@ export default function App() {
                               key={ev.id}
                               className="relative rounded-xl border border-rose-500/25 bg-rose-500/5 p-2.5"
                             >
-                              <span className="absolute -left-[23px] top-3.5 h-2.5 w-2.5 rounded-full border-2 border-[#090d14] bg-rose-500" />
-                              <div className="flex items-center justify-between text-[10px] text-rose-300/80">
+                              <span className="absolute -left-[23px] top-3.5 h-2.5 w-2.5 rounded-full border-2 border-slate-50 dark:border-[#090d14] bg-rose-500" />
+                              <div className="flex items-center justify-between text-[10px] text-rose-700 dark:text-rose-300/80">
                                 <span className="font-semibold uppercase">
                                   #{ev.seq} - {ev.kind}
                                 </span>
-                                <span>{formatTime(ev.timestamp)}</span>
+                                <span>{formatTime(ev.timestamp, resolvedLang)}</span>
                               </div>
-                              <pre className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[11px] text-rose-100">
+                              <pre className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[11px] text-rose-900 dark:text-rose-100">
                                 {renderMaskedContent(ev.content)}
                               </pre>
                             </div>
@@ -962,14 +1045,14 @@ export default function App() {
       </div>
 
       {/* Alt Durum Cubugu */}
-      <footer className="flex h-8 shrink-0 items-center justify-between border-t border-slate-800/90 bg-[#0c111b] px-3 text-[10px] text-slate-400">
-        <span className="truncate">Tepside aktif | Portable SQLite</span>
+      <footer className="flex h-8 shrink-0 items-center justify-between border-t border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0c111b] px-3 text-[10px] text-slate-500 dark:text-slate-400">
+        <span className="truncate">{t.footerStatus}</span>
         <button
           onClick={() => quitApp()}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-rose-600 dark:hover:text-rose-300"
         >
           <Power className="h-3 w-3" />
-          Cikis
+          {t.quit}
         </button>
       </footer>
 
@@ -978,10 +1061,10 @@ export default function App() {
         <div
           className={`fixed bottom-10 right-3 z-50 max-w-xs rounded-xl border px-3 py-2 text-[11px] font-medium shadow-2xl ${
             toast.kind === "success"
-              ? "border-emerald-500/40 bg-emerald-950/95 text-emerald-200"
+              ? "border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/95 text-emerald-800 dark:text-emerald-200"
               : toast.kind === "error"
-              ? "border-rose-500/40 bg-rose-950/95 text-rose-200"
-              : "border-slate-700 bg-slate-900/95 text-slate-200"
+              ? "border-rose-500/40 bg-rose-50 dark:bg-rose-950/95 text-rose-800 dark:text-rose-200"
+              : "border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/95 text-slate-800 dark:text-slate-200"
           }`}
         >
           {toast.message}
@@ -992,6 +1075,7 @@ export default function App() {
       <NewFlightModal
         open={newFlightOpen}
         profiles={profiles}
+        lang={resolvedLang}
         busy={busyAction}
         onClose={() => setNewFlightOpen(false)}
         onSubmit={handleStartFlight}
@@ -1001,15 +1085,14 @@ export default function App() {
       {rollbackTarget && (
       <ConfirmRollbackModal
         open
+        lang={resolvedLang}
         title={
           rollbackTarget?.mode === "file"
-            ? `Dosyayi Geri Al: ${rollbackTarget.change.rel_path}`
-            : "Tum Oturumu Geri Al"
+            ? `${t.rollbackFileTitle}: ${rollbackTarget.change.rel_path}`
+            : t.rollbackSessionTitle
         }
         description={
-          rollbackTarget?.mode === "file"
-            ? "Bu dosya oturum baslamadan onceki haline dondurulecek."
-            : "Bu oturumdaki tum dosya degisiklikleri onceki haline dondurulecek."
+          rollbackTarget?.mode === "file" ? t.rollbackFileDesc : t.rollbackSessionDesc
         }
         busy={busyAction}
         onClose={() => setRollbackTarget(null)}
@@ -1019,15 +1102,29 @@ export default function App() {
 
       <ConfirmModal
         open={deleteTarget !== null}
-        title="Ucus kaydi silinsin mi?"
-        description="Gunluk, dosya farklari ve geri alma yedekleri kalici olarak silinir. Calisma dizinindeki dosyalara dokunulmaz."
-        confirmLabel={busyAction ? "Siliniyor..." : "Kalici Olarak Sil"}
+        lang={resolvedLang}
+        title={t.deleteConfirmTitle}
+        description={t.deleteConfirmDesc}
+        confirmLabel={busyAction ? t.deleting : t.deletePermanent}
         busy={busyAction}
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => deleteTarget && handleDeleteSession(deleteTarget)}
       />
 
-      <AboutModal open={aboutOpen} dbPath={dbPath} onClose={() => setAboutOpen(false)} />
+      <SettingsModal
+        open={settingsOpen}
+        lang={resolvedLang}
+        settings={settings}
+        onChange={handleSettingsChange}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      <AboutModal
+        open={aboutOpen}
+        lang={resolvedLang}
+        dbPath={dbPath}
+        onClose={() => setAboutOpen(false)}
+      />
     </div>
   );
 }
