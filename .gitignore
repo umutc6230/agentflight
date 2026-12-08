@@ -1,0 +1,39 @@
+# Rust / Cargo
+/target/
+/src-tauri/target/
+**/*.rs.bk
+
+# Node / Frontend
+/node_modules/
+/dist/
+/.vite/
+*.local
+
+# Runtime / Portable data
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+
+# OS
+.DS_Store
+Thumbs.db
+
+# AI arac dosyalari (GitHub'a push edilmez)
+CLAUDE.md
+.claude/
+AGENTS.md
+.codex/
+GEMINI.md
+.gemini/
+.cursor/
+.cursorrules
+.windsurf/
+.windsurfrules
+.aider*
+.opencode/
+opencode.json
+.github/copilot-instructions.md
+.specstory/
+.continue/

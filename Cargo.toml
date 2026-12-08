@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agentflight-core",
+    "crates/agentflight-cli",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Umut Celik <https://github.com/umutc6230>"]
+license = "MIT"
