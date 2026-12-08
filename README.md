@@ -50,6 +50,18 @@
       <sub><strong>Tray Popover (420 x 620)</strong> - Compact bottom-right bar mode</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/agentflight-live.jpg" alt="AgentFlight live log streaming" width="320" />
+      <br />
+      <sub><strong>Live Streaming</strong> - Output arrives while the agent runs, with a Stop button</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/agentflight-stopped.jpg" alt="AgentFlight stopped flight" width="320" />
+      <br />
+      <sub><strong>Stopped Flight</strong> - File changes are still recorded and can be rolled back or exported</sub>
+    </td>
+  </tr>
 </table>
 
 ## Architecture
