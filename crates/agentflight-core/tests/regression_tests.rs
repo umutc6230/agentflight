@@ -180,8 +180,13 @@ fn cancel_flag_stops_child_and_marks_interrupted() {
     fs::write(e.work.join("x.txt"), "x").unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let c2 = Arc::clone(&cancel);
+    let changed = e.work.join("x.txt");
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !fs::read(&changed).is_ok_and(|data| data.windows(7).any(|s| s == b"degisti"))
+            && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         c2.store(true, Ordering::SeqCst);
     });
     let started = std::time::Instant::now();
@@ -280,4 +285,34 @@ fn missing_cwd_is_rejected_before_session_is_created() {
         },
     );
     assert!(err.is_err());
+}
+
+#[test]
+fn custom_mask_applies_to_command_output_and_file_diff() {
+    let e = env();
+    fs::create_dir_all(e.db.parent().unwrap()).unwrap();
+    fs::write(e.db.with_file_name("masking-rules.json"), r#"["ACME-[0-9]+"]"#).unwrap();
+    let r = run(&e, shell(
+        "Write-Output ACME-123; Set-Content note.txt ACME-456",
+        "echo ACME-123; echo ACME-456 > note.txt",
+    ));
+    let db = Database::open(&e.db).unwrap();
+    let session = db.get_session(&r.session_id).unwrap();
+    assert!(!session.command.contains("ACME-"));
+    assert!(stdout_lines(&e.db, &r.session_id).join("").contains("[MASKED:CUSTOM]"));
+    let changes = db.list_file_changes(&r.session_id).unwrap();
+    assert!(changes[0].after_content.as_ref().unwrap().contains("[MASKED:CUSTOM]"));
+    agentflight_core::snapshot::preview_rollback(&db, &changes[0], false).unwrap();
+    assert!(e.work.join("note.txt").exists());
+}
+
+#[test]
+fn oversized_output_is_omitted_and_marks_recording_incomplete() {
+    let e = env();
+    let r = run(&e, shell(
+        "Write-Output ('x' * 1050000); Write-Output finished",
+        "head -c 1050000 /dev/zero | tr '\\\\0' x; echo; echo finished",
+    ));
+    assert_eq!(r.status, "incomplete");
+    assert_eq!(stdout_lines(&e.db, &r.session_id), vec!["finished"]);
 }

@@ -471,7 +471,8 @@ impl Database {
             _ => {
                 let has_blob = fc.before_hash.as_deref().is_some_and(|h| self.has_blob(h));
                 has_blob
-                    || (!fc.is_binary && !fc.has_masked_secrets && fc.before_content.is_some())
+                    || (!fc.is_binary && !fc.has_masked_secrets && fc.before_content.as_ref().is_some_and(|text|
+                        fc.before_hash.as_ref() == Some(&crate::snapshot::sha256_hex(text.as_bytes()))))
             }
         }
     }

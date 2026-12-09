@@ -283,6 +283,17 @@ fn running_flights(flights: State<'_, FlightState>) -> Result<Vec<String>, Strin
 }
 
 #[tauri::command(async)]
+fn preview_rollback(session_id: String, change_id: Option<i64>) -> Result<Vec<String>, String> {
+    let db = open_db()?;
+    let changes = db.list_file_changes(&session_id).map_err(|e| e.to_string())?;
+    Ok(changes.iter().filter(|c| !c.rolled_back && change_id.is_none_or(|id| id == c.id))
+        .map(|c| match agentflight_core::snapshot::preview_rollback(&db, c, false) {
+            Ok(()) => format!("OK  {}", c.rel_path),
+            Err(e) => format!("! {}: {}", c.rel_path, e),
+        }).collect())
+}
+
+#[tauri::command(async)]
 fn rollback_single_file(change_id: i64, force: bool) -> Result<FileChangeRecord, String> {
     rollback_file_change(&open_db()?, change_id, force).map_err(|e| e.to_string())
 }
@@ -406,6 +417,7 @@ fn main() {
             start_flight,
             stop_flight,
             running_flights,
+            preview_rollback,
             rollback_single_file,
             rollback_entire_session,
             delete_session,

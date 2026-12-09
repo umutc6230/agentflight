@@ -64,11 +64,15 @@ pub struct Snapshot {
     pub unbacked_files: usize,
     /// Dosya siniri asildi ve tarama yarim kaldi
     pub truncated: bool,
+    pub unreadable: usize,
 }
 
 impl Snapshot {
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.unreadable > 0 {
+            out.push(format!("{} entries could not be scanned; uncertain creations/deletions excluded.", self.unreadable));
+        }
         if self.truncated {
             out.push(format!(
                 "Calisma dizini {} dosya sinirini asti; tarama yarim kaldi. Daha dar bir klasor secin.",
@@ -157,6 +161,7 @@ pub fn capture_snapshot(
 ) -> Result<Snapshot> {
     let mut snap = Snapshot::default();
     if !root.exists() {
+        snap.unreadable += 1;
         return Ok(snap);
     }
     let excluded = excluded_rel_paths(root, exclude);
@@ -180,19 +185,21 @@ pub fn capture_snapshot(
         })
         .build();
 
-    for entry in walker.flatten() {
-        let Some(ft) = entry.file_type() else { continue };
+    for entry in walker {
+        let Ok(entry) = entry else { snap.unreadable += 1; continue };
+        let Some(ft) = entry.file_type() else { snap.unreadable += 1; continue };
         let path = entry.path();
         if ft.is_dir() {
             // .gitignore'da olsa bile .env* dosyalarini ekle
             if let Ok(rd) = fs::read_dir(path) {
-                for f in rd.flatten() {
+                for item in rd {
+                    let Ok(f) = item else { snap.unreadable += 1; continue };
                     let is_env = f.file_name().to_string_lossy().starts_with(".env");
                     if is_env && f.file_type().is_ok_and(|t| t.is_file()) {
                         paths.insert(f.path());
                     }
                 }
-            }
+            } else { snap.unreadable += 1; }
         } else if ft.is_file() {
             paths.insert(path.to_path_buf());
         }
@@ -204,15 +211,15 @@ pub fn capture_snapshot(
 
     let mut budget = MEMORY_BUDGET_BYTES;
     for path in paths {
-        let Some(rel) = rel_string(root, &path) else { continue };
+        let Some(rel) = rel_string(root, &path) else { snap.unreadable += 1; continue };
         if is_excluded(&rel, &excluded) {
             continue;
         }
-        let Ok(meta) = fs::metadata(&path) else { continue };
+        let Ok(meta) = fs::metadata(&path) else { snap.unreadable += 1; continue };
         let size = meta.len();
 
         let snapshot = if size <= MAX_BACKUP_BYTES && size <= budget {
-            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(bytes) = fs::read(&path) else { snap.unreadable += 1; continue };
             let hash = sha256_hex(&bytes);
             let is_binary = size > MAX_DISPLAY_BYTES || looks_binary(&bytes);
             let unchanged = baseline
@@ -229,7 +236,7 @@ pub fn capture_snapshot(
                 bytes: keep,
             }
         } else {
-            let Ok(hash) = hash_file_streaming(&path) else { continue };
+            let Ok(hash) = hash_file_streaming(&path) else { snap.unreadable += 1; continue };
             snap.unbacked_files += 1;
             FileSnapshot {
                 hash,
@@ -284,7 +291,7 @@ pub fn compute_file_changes(
 
     for (rel_path, a) in &after.files {
         match before.files.get(rel_path) {
-            None => {
+            None if !before.truncated && before.unreadable == 0 => {
                 let (after_content, count) = masked_text(a);
                 total_masked += count;
                 changes.push(FileChangeRecord {
@@ -316,7 +323,7 @@ pub fn compute_file_changes(
     }
 
     for (rel_path, b) in &before.files {
-        if !after.files.contains_key(rel_path) {
+        if !after.truncated && after.unreadable == 0 && !after.files.contains_key(rel_path) {
             let (before_content, count) = masked_text(b);
             total_masked += count;
             changes.push(FileChangeRecord {
@@ -366,6 +373,35 @@ fn safe_join(root: &Path, rel_path: &str) -> Result<PathBuf> {
     Ok(root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)))
 }
 
+fn validate_target(root: &Path, target: &Path) -> Result<()> {
+    if !root.is_absolute() || !root.is_dir() {
+        return Err(conflict("Original workspace unavailable or ambiguous".into()));
+    }
+    for path in target.ancestors() {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                #[cfg(windows)]
+                let linked = {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_attributes() & 0x400 != 0
+                };
+                #[cfg(not(windows))]
+                let linked = meta.file_type().is_symlink();
+                if linked || (path == target && !meta.is_file()) {
+                    return Err(conflict(format!("Unsupported rollback target: {}", path.display())));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+pub fn preview_rollback(db: &Database, change: &FileChangeRecord, force: bool) -> Result<()> {
+    plan_rollback(db, change, force).map(|_| ())
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
@@ -404,6 +440,7 @@ fn plan_rollback(db: &Database, change: &FileChangeRecord, force: bool) -> Resul
     }
     let session = db.get_session(&change.session_id)?;
     let target = safe_join(Path::new(&session.cwd), &change.rel_path)?;
+    validate_target(Path::new(&session.cwd), &target)?;
     let current_hash = if target.is_file() {
         Some(hash_file_streaming(&target)?)
     } else {
@@ -453,7 +490,7 @@ fn plan_rollback(db: &Database, change: &FileChangeRecord, force: bool) -> Resul
             }
             // Eski (v0.1) kayitlar: yalniz maskesiz metin varsa geri yazilabilir
             match (&change.before_content, change.is_binary, change.has_masked_secrets) {
-                (Some(text), false, false) => Ok(RollbackAction::Write(target, text.clone().into_bytes())),
+                (Some(text), false, false) if sha256_hex(text.as_bytes()) == before_hash => Ok(RollbackAction::Write(target, text.clone().into_bytes())),
                 (_, _, true) => Err(conflict(format!(
                     "{}: ham yedek yok ve kayitli icerik maskeli; geri yazmak gercek sirri silerdi",
                     change.rel_path
@@ -472,6 +509,9 @@ fn plan_rollback(db: &Database, change: &FileChangeRecord, force: bool) -> Resul
 }
 
 fn apply_rollback(db: &Database, change: &FileChangeRecord, action: RollbackAction) -> Result<()> {
+    let session = db.get_session(&change.session_id)?;
+    let root = Path::new(&session.cwd);
+    validate_target(root, &safe_join(root, &change.rel_path)?)?;
     match action {
         RollbackAction::Noop => {}
         RollbackAction::Remove(p) => fs::remove_file(p)?,
@@ -554,6 +594,16 @@ mod tests {
         assert!(safe_join(root, "").is_err());
         assert!(safe_join(root, "surum..notlari.md").is_ok());
         assert!(safe_join(root, "src/main.rs").is_ok());
+    }
+
+    #[test]
+    fn partial_scans_do_not_infer_creation_or_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("note"), "content").unwrap();
+        let full = capture_snapshot(dir.path(), &[], None).unwrap();
+        let partial = Snapshot { unreadable: 1, ..Default::default() };
+        assert!(compute_file_changes("test", &partial, &full).0.is_empty());
+        assert!(compute_file_changes("test", &full, &partial).0.is_empty());
     }
 
     #[test]

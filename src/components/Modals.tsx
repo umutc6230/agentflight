@@ -214,7 +214,7 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
           </div>
           <div className="flex-1">
             <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">{title}</h3>
-            <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+            <p className="max-h-44 overflow-auto whitespace-pre-line mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
               {description}
             </p>
           </div>
@@ -410,7 +410,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
           </div>
           <div className="flex-1">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</h3>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">{description}</p>
+            <p className="max-h-44 overflow-auto whitespace-pre-line mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">{description}</p>
           </div>
         </div>
         <div className="mt-5 flex justify-end gap-2">

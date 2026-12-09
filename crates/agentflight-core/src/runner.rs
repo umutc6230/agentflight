@@ -87,6 +87,7 @@ struct EventWriter {
     write_failures: AtomicUsize,
     closed: AtomicBool,
     sink: Option<EventSink>,
+    custom: crate::secret::CustomRules,
 }
 
 impl EventWriter {
@@ -136,19 +137,43 @@ fn spawn_reader<R: Read + Send + 'static>(
         loop {
             buf.clear();
             // Bayt bazli okuma: gecersiz UTF-8 okumayi asla durdurmaz, boru hep bosaltilir
-            match reader.read_until(b'\n', &mut buf) {
+            const MAX_LINE: usize = 1024 * 1024;
+            match Read::by_ref(&mut reader).take((MAX_LINE + 1) as u64).read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            if echo {
-                let _ = if kind == "stderr" {
-                    std::io::stderr().write_all(&buf)
-                } else {
-                    std::io::stdout().write_all(&buf)
-                };
+            let echo_bytes = |data: &[u8]| {
+                if echo {
+                    let _ = if kind == "stderr" {
+                        std::io::stderr().write_all(data)
+                    } else {
+                        std::io::stdout().write_all(data)
+                    };
+                }
+            };
+            echo_bytes(&buf);
+            if buf.len() > MAX_LINE {
+                // Scan boundaries even in omitted lines so a following PEM body stays masked.
+                let mut tail = Vec::new();
+                loop {
+                    tail.extend_from_slice(&buf);
+                    masker.observe_pem_boundaries(&String::from_utf8_lossy(&tail));
+                    let keep_from = tail.len().saturating_sub(100);
+                    tail.drain(..keep_from);
+                    if buf.ends_with(b"\n") { break; }
+                    buf.clear();
+                    match Read::by_ref(&mut reader).take(65536).read_until(b'\n', &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => echo_bytes(&buf),
+                    }
+                }
+                writer.emit("system", "Output line exceeded 1 MiB and was omitted.", true);
+                writer.write_failures.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
             let line = decode_output_line(&buf);
-            let m = masker.mask_line(&line);
+            let mut m = masker.mask_line(&line);
+            writer.custom.apply(&mut m);
             masked.fetch_add(m.count, Ordering::Relaxed);
             let is_err = looks_like_error(&m.text);
             if is_err {
@@ -181,6 +206,11 @@ fn build_command(opts: &RunOptions, cwd: &Path) -> Command {
         c
     };
 
+    #[cfg(unix)]
+    if separate_process_group(opts) {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.current_dir(cwd);
     if opts.interactive {
         cmd.stdin(Stdio::inherit())
@@ -206,7 +236,20 @@ fn build_command(opts: &RunOptions, cwd: &Path) -> Command {
 }
 
 /// Alt sureci ve (Windows'ta) tum alt agacini sonlandirir.
-fn kill_tree(child: &mut Child) {
+#[cfg(unix)]
+fn separate_process_group(opts: &RunOptions) -> bool {
+    use std::io::IsTerminal;
+    !opts.interactive && (!opts.echo_to_stdio || !std::io::stdin().is_terminal())
+}
+
+fn kill_tree(child: &mut Child, _opts: &RunOptions) {
+    #[cfg(unix)]
+    if separate_process_group(_opts) {
+        // Only non-interactive children are assigned their own process group.
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status();
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -241,7 +284,10 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
         )));
     }
 
-    let masked_cmd = mask_secrets(&opts.command.join(" "));
+    let cwd = std::fs::canonicalize(cwd)?;
+    let custom = crate::secret::CustomRules::load(&db_path.with_file_name("masking-rules.json"))?;
+    let mut masked_cmd = mask_secrets(&opts.command.join(" "));
+    custom.apply(&mut masked_cmd);
     let session_id = opts
         .session_id
         .clone()
@@ -281,6 +327,7 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
         write_failures: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
         sink: opts.on_event.clone(),
+        custom,
     });
     writer.emit("command", &masked_cmd.text, false);
 
@@ -379,11 +426,15 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
             .is_some_and(|c| c.load(Ordering::SeqCst));
         if cancelled {
             let since = *cancel_seen.get_or_insert_with(|| {
+                #[cfg(unix)]
+                if separate_process_group(&opts) && !opts.hide_console {
+                    let _ = Command::new("/bin/kill").args(["-INT", "--", &format!("-{}", child.id())]).status();
+                }
                 writer.emit("system", "Durdurma istegi alindi.", false);
                 Instant::now()
             });
             if !killed && since.elapsed() >= grace {
-                kill_tree(&mut child);
+                kill_tree(&mut child, &opts);
                 killed = true;
             }
         }
@@ -413,7 +464,18 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
     };
 
     let after = capture_snapshot(&cwd, &exclude, Some(&before))?;
-    let (file_changes, diff_masked) = compute_file_changes(&session_id, &before, &after);
+    for warning in after.warnings() { writer.emit("system", &warning, true); }
+    let incomplete_scan = before.truncated || after.truncated || before.unreadable + after.unreadable > 0;
+    let (mut file_changes, mut diff_masked) = compute_file_changes(&session_id, &before, &after);
+    for change in &mut file_changes {
+        for text in [&mut change.before_content, &mut change.after_content].into_iter().flatten() {
+            let mut result = crate::MaskResult { text: std::mem::take(text), count: 0 };
+            writer.custom.apply(&mut result);
+            *text = result.text;
+            diff_masked += result.count;
+            change.has_masked_secrets |= result.count > 0;
+        }
+    }
     let total_masked = masked_counter.load(Ordering::Relaxed) + diff_masked;
 
     {
@@ -449,7 +511,7 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
     if failures > 0 {
         writer.emit(
             "system",
-            &format!("{failures} kayit veritabanina yazilamadi (kilit/disk hatasi)."),
+            &format!("{failures} kayit eksik (satir siniri veya yazma hatasi)."),
             true,
         );
         if opts.echo_to_stdio {
@@ -459,6 +521,7 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
 
     drop(heartbeat_guard);
     let _ = heartbeat.join();
+    let status = if status == "completed" && (failures > 0 || incomplete_scan) { "incomplete" } else { status };
     finish(exit_code, status, total_masked as i64)?;
     writer.closed.store(true, Ordering::SeqCst);
 

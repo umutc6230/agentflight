@@ -43,6 +43,7 @@ import {
   quitApp,
   rollbackEntireSession,
   rollbackSingleFile,
+  previewRollback,
   runningFlights,
   saveSettings,
   startFlight,
@@ -128,6 +129,7 @@ function statusText(t: ReturnType<typeof getDict>, status: string): string {
     failed: t.statusFailed,
     interrupted: t.statusInterrupted,
     aborted: t.statusAborted,
+    incomplete: t.statusIncomplete,
   };
   return labels[status] ?? status;
 }
@@ -192,6 +194,18 @@ export default function App() {
     | { mode: "session"; sessionId: string }
     | null
   >(null);
+  const [preview, setPreview] = useState<string[]>([]);
+  useEffect(() => {
+    let active = true;
+    setPreview([]);
+    if (rollbackTarget) {
+      const file = rollbackTarget.mode === "file" ? rollbackTarget.change : null;
+      const id = rollbackTarget.mode === "session" ? rollbackTarget.sessionId : rollbackTarget.change.session_id;
+      previewRollback(id, file?.id).then(rows => { if (active) setPreview(rows); })
+        .catch(err => { if (active) setPreview([String(err)]); });
+    }
+    return () => { active = false; };
+  }, [rollbackTarget]);
   const [toast, setToast] = useState<Toast | null>(null);
   const [running, setRunning] = useState<Set<string>>(new Set());
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -265,7 +279,7 @@ export default function App() {
         setDbPath(path);
 
         if (list.length > 0) {
-          if (!keepSelection || !selectedId || !list.some((s) => s.session.id === selectedId)) {
+          if (!keepSelection || !selectedIdRef.current || !list.some((s) => s.session.id === selectedIdRef.current)) {
             setSelectedId(list[0].session.id);
           }
         } else {
@@ -286,10 +300,14 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const detailRequest = useRef(0);
+  const [visibleRows, setVisibleRows] = useState(300);
   const loadDetail = useCallback(
     async (sessionId: string) => {
       try {
+        const request = ++detailRequest.current;
         const d = await getSessionDetail(sessionId);
+        if (request !== detailRequest.current || selectedIdRef.current !== sessionId) return;
         setDetail(d);
         if (d.file_changes.length > 0) {
           // Yenilemede kullanicinin sectigi dosya korunur
@@ -309,6 +327,7 @@ export default function App() {
 
   useEffect(() => {
     if (selectedId) {
+      setVisibleRows(300);
       loadDetail(selectedId);
     }
   }, [selectedId, loadDetail]);
@@ -316,14 +335,21 @@ export default function App() {
   // Canli ucus olaylari: secili oturuma aninda eklenir
   useEffect(() => {
     runningFlights().then((ids) => setRunning(new Set(ids)));
-    const offEvent = onFlightEvent((ev) => {
-      if (ev.session_id !== selectedIdRef.current) return;
-      setDetail((prev) =>
-        prev && prev.summary.session.id === ev.session_id && !prev.events.some((e) => e.id === ev.id)
-          ? { ...prev, events: [...prev.events, ev] }
-          : prev
-      );
+    let pending: SessionDetail["events"] = [];
+    const offEvent = onFlightEvent(ev => {
+      if (ev.session_id === selectedIdRef.current) pending.push(ev);
     });
+    const flush = setInterval(() => {
+      if (!pending.length) return;
+      const batch = pending;
+      pending = [];
+      setDetail(prev => {
+        if (!prev) return prev;
+        const seen = new Set(prev.events.map(ev => ev.id));
+        const added = batch.filter(ev => ev.session_id === prev.summary.session.id && !seen.has(ev.id));
+        return added.length ? { ...prev, events: [...prev.events, ...added].sort((a, b) => a.seq - b.seq || a.id - b.id) } : prev;
+      });
+    }, 120);
     const offFinished = onFlightFinished((f) => {
       setRunning((prev) => {
         const next = new Set(prev);
@@ -344,6 +370,7 @@ export default function App() {
       if (selectedIdRef.current === f.session_id) loadDetail(f.session_id);
     });
     return () => {
+      clearInterval(flush);
       offEvent.then((off) => off());
       offFinished.then((off) => off());
     };
@@ -381,9 +408,12 @@ export default function App() {
       setDiffLines([]);
       return;
     }
+    let active = true;
+    setDiffLines([]);
     getFileDiff(selectedFile.id)
-      .then(setDiffLines)
-      .catch(() => setDiffLines([]));
+      .then(lines => { if (active) setDiffLines(lines); })
+      .catch(err => { if (active) showToast("error", String(err)); });
+    return () => { active = false; };
   }, [selectedFile]);
 
   const filteredEvents = useMemo(() => {
@@ -853,7 +883,8 @@ export default function App() {
                       </div>
 
                       <div className="flex-1 overflow-y-auto p-2.5 font-mono text-[11px] space-y-1">
-                        {filteredEvents.map((ev) => (
+                        {filteredEvents.length > visibleRows && <button onClick={() => setVisibleRows(n => n + 300)}>{resolvedLang === "tr" ? "Önceki kayıtları göster" : "Show earlier entries"} ({filteredEvents.length - visibleRows})</button>}
+                        {filteredEvents.slice(-visibleRows).map((ev) => (
                           <div
                             key={ev.id}
                             className={`flex items-start gap-2 rounded-lg px-2 py-1.5 ${
@@ -1091,9 +1122,7 @@ export default function App() {
             ? `${t.rollbackFileTitle}: ${rollbackTarget.change.rel_path}`
             : t.rollbackSessionTitle
         }
-        description={
-          rollbackTarget?.mode === "file" ? t.rollbackFileDesc : t.rollbackSessionDesc
-        }
+        description={[rollbackTarget.mode === "file" ? t.rollbackFileDesc : t.rollbackSessionDesc, ...preview].join("\n")}
         busy={busyAction}
         onClose={() => setRollbackTarget(null)}
         onConfirm={handleConfirmRollback}

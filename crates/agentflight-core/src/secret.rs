@@ -7,6 +7,37 @@ pub struct MaskResult {
     pub count: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct CustomRules(Vec<Regex>);
+
+impl CustomRules {
+    pub(crate) fn load(path: &std::path::Path) -> crate::Result<Self> {
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        let patterns: Vec<String> = serde_json::from_slice(&data)?;
+        let mut rules = Vec::new();
+        for (index, pattern) in patterns.iter().enumerate() {
+            let rule = Regex::new(pattern).ok().filter(|r| !r.is_match("")).ok_or_else(||
+                crate::AgentFlightError::InvalidInput(format!("Invalid masking rule {}", index + 1)))?;
+            rules.push(rule);
+        }
+        Ok(Self(rules))
+    }
+
+    pub(crate) fn apply(&self, result: &mut MaskResult) {
+        for rule in &self.0 {
+            let masked = rule.replace_all(&result.text, |_: &regex::Captures| {
+                result.count += 1;
+                "[MASKED:CUSTOM]"
+            });
+            if let std::borrow::Cow::Owned(text) = masked { result.text = text; }
+        }
+    }
+}
+
 struct SecretRule {
     label: &'static str,
     regex: Regex,
@@ -138,6 +169,14 @@ pub struct LineMasker {
 impl LineMasker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn observe_pem_boundaries(&mut self, chunk: &str) {
+        static BOUNDARY: OnceLock<Regex> = OnceLock::new();
+        let re = BOUNDARY.get_or_init(|| Regex::new(r"(?i)-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+        for caps in re.captures_iter(chunk) {
+            self.in_private_key = caps[1].eq_ignore_ascii_case("BEGIN");
+        }
     }
 
     pub fn mask_line(&mut self, line: &str) -> MaskResult {

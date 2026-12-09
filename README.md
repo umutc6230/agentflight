@@ -30,7 +30,7 @@
 - **Live Log Streaming:** Output appears in the desktop app while the agent runs, with a **Stop** button. Non-UTF-8 output (for example Turkish `cmd` output) is decoded instead of being dropped.
 - **Before/After Workspace Diffs:** Captures SHA-256 workspace snapshots before and after each run and renders color-coded line diffs for created, modified, and deleted files.
 - **Error Timeline:** Isolates `stderr` and error-flagged events into a dedicated chronological timeline for rapid debugging.
-- **Safe Rollback with Conflict Protection:** Restores a single file or an entire session byte for byte from a local backup store (`data/blobs/`), including binary and non-UTF-8 files. Every file is checked first (SHA-256 against the post-run hash, deleted files re-created later, missing backups); if any file has a problem, nothing is touched.
+- **Safe Rollback with Conflict Protection:** Restores a single file or an entire session byte for byte from a local backup store (`data/blobs/`), including binary and non-UTF-8 files. Every file is checked first (SHA-256 against the post-run hash, deleted files re-created later, missing backups); preflight conflicts stop the operation before writes begin.
 - **Export & Retention:** Export a session as Markdown or JSON (masked content only) and prune old sessions.
 - **System Tray Popover + Expandable UI:** Lives quietly in the Windows system tray (`420 x 620` frameless bottom-right popover) with Pin and Expand (`1140 x 740`) controls for deep diff inspection.
 - **100% Portable:** Zero installation, zero registry writes, zero AppData pollution. Everything lives alongside the executable in `data/agentflight.db`.
@@ -155,3 +155,9 @@ cargo build --release -p agentflight-app -p agentflight-cli
 ## License
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+
+### Recording controls
+
+Place a JSON array of regular expressions in `masking-rules.json` beside the SQLite database. For example, `["ACME-[A-Z0-9]{12}"]` adds an organization-specific mask for new command records, captured output and text diffs. Invalid rules stop recording before the agent starts. Raw rollback backups still contain the original bytes. Output lines larger than 1 MiB are omitted and the recorder logs a warning.
+
+Use `agentflight-cli rollback SESSION --dry-run` to inspect conflicts without changing files. Add `--change ID` for a single change. Actual rollback repeats the checks. A filesystem failure during writes can leave a partially restored session; the error lists completed files. If a scan is incomplete, ambiguous creations and deletions are excluded.

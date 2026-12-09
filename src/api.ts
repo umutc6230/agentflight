@@ -348,3 +348,7 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
     await invoke<void>("save_settings", { settings });
   }
 }
+
+export async function previewRollback(sessionId: string, changeId?: number): Promise<string[]> {
+  return isTauriRuntime() ? invoke("preview_rollback", { sessionId, changeId }) : [];
+}

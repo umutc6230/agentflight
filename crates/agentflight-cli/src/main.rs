@@ -65,6 +65,10 @@ enum Commands {
         #[arg(long)]
         change: Option<i64>,
 
+        /// Check rollback targets and backups without writing files
+        #[arg(long)]
+        dry_run: bool,
+
         /// Dosya oturumdan sonra degistirilmis olsa bile geri al (maskeli icerik asla yazilmaz)
         #[arg(long, default_value_t = false)]
         force: bool,
@@ -203,12 +207,34 @@ fn main() -> ExitCode {
         Commands::Rollback {
             session_id,
             change,
+            dry_run,
             force,
         } => {
             let db = match Database::open(&db_path) {
                 Ok(db) => db,
                 Err(e) => return fail(e),
             };
+            let sid = match resolve_session_id(&db, &session_id) {
+                Ok(s) => s,
+                Err(e) => return fail(e),
+            };
+            let changes = match db.list_file_changes(&sid) {
+                Ok(rows) => rows,
+                Err(e) => return fail(e),
+            };
+            if change.is_some_and(|id| !changes.iter().any(|fc| fc.id == id)) {
+                return fail("Change does not belong to this session");
+            }
+            if dry_run {
+                let mut blocked = false;
+                for fc in changes.iter().filter(|fc| !fc.rolled_back && change.is_none_or(|id| fc.id == id)) {
+                    match agentflight_core::snapshot::preview_rollback(&db, fc, force) {
+                        Ok(()) => println!("OK  {}  {}", fc.change_type, fc.rel_path),
+                        Err(e) => { eprintln!("BLOCKED  {}  {}", fc.rel_path, e); blocked = true; }
+                    }
+                }
+                return if blocked { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+            }
             if let Some(change_id) = change {
                 return match rollback_file_change(&db, change_id, force) {
                     Ok(fc) => {
@@ -218,10 +244,6 @@ fn main() -> ExitCode {
                     Err(e) => fail(e),
                 };
             }
-            let sid = match resolve_session_id(&db, &session_id) {
-                Ok(s) => s,
-                Err(e) => return fail(e),
-            };
             match rollback_session(&db, &sid, force) {
                 Ok(count) => {
                     println!("[AgentFlight] {count} dosya degisikligi guvenle geri alindi.");
