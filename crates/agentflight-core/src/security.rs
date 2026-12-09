@@ -142,7 +142,8 @@ pub fn snapshot_process_connections(pids: &HashSet<u32>) -> Vec<NetworkConnectio
     out
 }
 
-/// Bir olay kaydi icin kurcalanamaz SHA-256 hash zinciri degeri hesaplar.
+/// Olay kaydi icin SHA-256 hash zinciri halkasi. Anahtarsizdir: kayitlarin bozulmasini ve
+/// araya/ortaya mudahaleyi gosterir; DB'ye yazabilen biri zinciri bastan hesaplayabilir.
 pub fn compute_event_hash(
     prev_hash: &str,
     session_id: &str,

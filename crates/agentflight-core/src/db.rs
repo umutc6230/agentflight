@@ -247,7 +247,7 @@ impl Database {
                 .execute("ALTER TABLE sessions ADD COLUMN heartbeat_at TEXT", [])?;
         }
 
-        // v0.3 gocu: kurcalanamaz SHA-256 olay hash zinciri
+        // v0.3 gocu: SHA-256 olay hash zinciri (bozulma/eksik kayit tespiti; anahtarsiz, kasitli yeniden hesaplamayi engellemez)
         let has_event_hash: bool = self
             .conn
             .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'event_hash'")?
@@ -325,10 +325,8 @@ impl Database {
                     "UPDATE sessions SET status = 'aborted', ended_at = COALESCE(ended_at, ?2) WHERE id = ?1 AND status = 'running'",
                     params![id, now],
                 )?;
-                let seq = self.next_event_seq(&id)?;
-                self.append_event(
+                self.append_event_next(
                     &id,
-                    seq,
                     &now,
                     "system",
                     "Sarmalayici beklenmedik sekilde sonlandi (kapatildi veya olduruldu); dosya farklari kaydedilemedi.",
@@ -432,6 +430,33 @@ impl Database {
             checked_count: checked,
             broken_at_seq: None,
         })
+    }
+
+    /// Seq ve hash zinciri halkasini tek yazma kilidi icinde atar; ayni oturuma birden cok
+    /// baglanti (canli dosya izleyici + tarayici) yazsa da zincir catallanmaz.
+    pub fn append_event_next(
+        &self,
+        session_id: &str,
+        timestamp: &str,
+        kind: &str,
+        content: &str,
+        is_error: bool,
+    ) -> Result<i64> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = self.next_event_seq(session_id).and_then(|seq| {
+            self.append_event(session_id, seq, timestamp, kind, content, is_error)
+                .map(|_| seq)
+        });
+        match res {
+            Ok(seq) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(seq)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     pub fn next_event_seq(&self, session_id: &str) -> Result<i64> {
@@ -682,6 +707,35 @@ mod tests {
             status: status.into(),
             masked_secret_count: 0,
         }
+    }
+
+    #[test]
+    fn concurrent_writers_keep_hash_chain_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("af.db");
+        Database::open(&path)
+            .unwrap()
+            .create_session(&session("s", &Utc::now().to_rfc3339(), "running"))
+            .unwrap();
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let db = Database::open(&path).unwrap();
+                    for i in 0..40 {
+                        let now = Utc::now().to_rfc3339();
+                        db.append_event_next("s", &now, "stdout", &format!("{w}-{i}"), false)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        writers.into_iter().for_each(|t| t.join().unwrap());
+
+        let db = Database::open(&path).unwrap();
+        let v = db.verify_session_integrity("s").unwrap();
+        assert!(v.valid, "{v:?}");
+        assert_eq!(v.checked_count, 80);
     }
 
     #[test]

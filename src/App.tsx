@@ -123,6 +123,10 @@ function StatusIcon({ status, label }: { status: string; label: string }) {
       return <Square aria-label={label} className="h-3 w-3 text-amber-500 dark:text-amber-400" />;
     case "aborted":
       return <Ban aria-label={label} className="h-3.5 w-3.5 text-slate-400" />;
+    case "incomplete":
+      return <AlertOctagon aria-label={label} className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />;
+    case "killed":
+      return <Power aria-label={label} className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400" />;
     default:
       return <Activity aria-label={label} className="h-3.5 w-3.5 animate-pulse text-sky-500 dark:text-sky-400" />;
   }
@@ -136,6 +140,7 @@ function statusText(t: ReturnType<typeof getDict>, status: string): string {
     interrupted: t.statusInterrupted,
     aborted: t.statusAborted,
     incomplete: t.statusIncomplete,
+    killed: t.statusKilled,
   };
   return labels[status] ?? status;
 }
@@ -221,6 +226,7 @@ export default function App() {
   const [toast, setToast] = useState<Toast | null>(null);
   const [running, setRunning] = useState<Set<string>>(new Set());
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [killTarget, setKillTarget] = useState<string | null>(null);
 
   // Olay dinleyicileri bir kez kurulur; guncel secimi ref'ten okurlar
   const selectedIdRef = useRef<string | null>(null);
@@ -401,15 +407,19 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Zincir yalniz biten ucusta bir kez dogrulanir; canli ucusta her olayda bastan hash'lenmez
+  const integrityStatus = detail?.summary.session.id === selectedId ? detail?.summary.session.status : undefined;
   useEffect(() => {
-    if (selectedId) {
-      verifySessionIntegrity(selectedId)
-        .then(setIntegrity)
-        .catch(() => setIntegrity(null));
-    } else {
-      setIntegrity(null);
-    }
-  }, [selectedId, detail?.events.length]);
+    setIntegrity(null);
+    if (!selectedId || !integrityStatus || integrityStatus === "running") return;
+    let stale = false;
+    verifySessionIntegrity(selectedId)
+      .then((v) => !stale && setIntegrity(v))
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [selectedId, integrityStatus]);
 
   // CLI'dan baslatilan ve hala calisan oturumlar icin hafif yoklama
   const hasExternalRunning = sessions.some(
@@ -560,6 +570,22 @@ export default function App() {
     }
   };
 
+  const handleKill = async (sessionId: string) => {
+    setBusyAction(true);
+    try {
+      const rolled = await killAndRollback(sessionId, false);
+      showToast("info", `${t.killDone}: ${rolled}`);
+      setWatcherStatus(await getWatcherStatus());
+      await refreshSessions(true);
+      await loadDetail(sessionId);
+    } catch (err) {
+      showToast("error", String(err));
+    } finally {
+      setKillTarget(null);
+      setBusyAction(false);
+    }
+  };
+
   const showListPane = !isCompactLayout || compactView === "list";
   const showDetailPane = !isCompactLayout || compactView === "detail";
 
@@ -587,16 +613,14 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-0.5">
-          {!watcherStatus.enabled && (
-            <button
-              onClick={() => setNewFlightOpen(true)}
-              title={t.newFlight}
-              className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
-            >
-              <Play className="h-3 w-3" />
-              {!isCompactLayout && <span>{t.newFlight}</span>}
-            </button>
-          )}
+          <button
+            onClick={() => setNewFlightOpen(true)}
+            title={t.newFlight}
+            className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
+          >
+            <Play className="h-3 w-3" />
+            {!isCompactLayout && <span>{t.newFlight}</span>}
+          </button>
           <button
             onClick={() => refreshSessions(true)}
             disabled={loading}
@@ -664,22 +688,10 @@ export default function App() {
                 onClick={async () => {
                   const next = await setWatcherEnabled(!watcherStatus.enabled);
                   setWatcherStatus(next);
-                  showToast(
-                    "info",
-                    next.enabled
-                      ? resolvedLang === "tr"
-                        ? "Otomatik ajan izleme acildi."
-                        : "Auto-watch enabled."
-                      : resolvedLang === "tr"
-                      ? "Otomatik ajan izleme kapatildi."
-                      : "Auto-watch paused."
-                  );
+                  showToast("info", next.enabled ? t.autoWatchOn : t.autoWatchOff);
                 }}
-                title={
-                  resolvedLang === "tr"
-                    ? "Calisan Claude/Codex/OpenCode ajanlarini otomatik takip et"
-                    : "Automatically track running Claude/Codex/OpenCode agents"
-                }
+                title={t.autoWatchHint}
+                aria-pressed={watcherStatus.enabled}
                 className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
                   watcherStatus.enabled
                     ? watcherStatus.active_agents.length > 0
@@ -699,9 +711,9 @@ export default function App() {
                 />
                 {watcherStatus.enabled
                   ? watcherStatus.active_agents.length > 0
-                    ? `Auto: ${watcherStatus.active_agents.length} ${resolvedLang === "tr" ? "aktif" : "active"}`
+                    ? `Auto: ${watcherStatus.active_agents.length} ${t.autoActive}`
                     : `Auto-Watch`
-                  : `Auto: ${resolvedLang === "tr" ? "Kapali" : "Off"}`}
+                  : `Auto: ${t.autoOff}`}
               </button>
             </div>
 
@@ -829,8 +841,8 @@ export default function App() {
                         <span
                           title={
                             integrity.valid
-                              ? `SHA-256 hash zinciri dogrulandi (${integrity.checked_count} olay)`
-                              : `Butunluk ihlali tespit edildi (seq #${integrity.broken_at_seq})`
+                              ? `${t.chainOkTitle} (${integrity.checked_count})`
+                              : `${t.chainBrokenTitle} (seq #${integrity.broken_at_seq})`
                           }
                           className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold ${
                             integrity.valid
@@ -839,32 +851,18 @@ export default function App() {
                           }`}
                         >
                           <ShieldCheck className="h-3 w-3" />
-                          {integrity.valid ? "SHA-256 OK" : "IHLAL!"}
+                          {integrity.valid ? t.chainOk : t.chainBroken}
                         </span>
                       )}
                       {watcherStatus.active_agents.some(
                         (a) => a.session_id === detail.summary.session.id
                       ) && (
                         <button
-                          onClick={async () => {
-                            try {
-                              const rolled = await killAndRollback(detail.summary.session.id, false);
-                              showToast(
-                                "info",
-                                resolvedLang === "tr"
-                                  ? `Ajan sonlandirildi ve ${rolled} dosya geri alindi.`
-                                  : `Agent killed and ${rolled} files rolled back.`
-                              );
-                              await refreshSessions(true);
-                              await loadDetail(detail.summary.session.id);
-                            } catch (err) {
-                              showToast("error", String(err));
-                            }
-                          }}
+                          onClick={() => setKillTarget(detail.summary.session.id)}
                           className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500"
                         >
                           <Ban className="h-3 w-3" />
-                          {resolvedLang === "tr" ? "Acil Durdur + Geri Al" : "Kill + Rollback"}
+                          {t.killButton}
                         </button>
                       )}
                     </div>
@@ -1000,7 +998,7 @@ export default function App() {
                       </div>
 
                       <div className="flex-1 overflow-y-auto p-2.5 font-mono text-[11px] space-y-1">
-                        {filteredEvents.length > visibleRows && <button onClick={() => setVisibleRows(n => n + 300)}>{resolvedLang === "tr" ? "Önceki kayıtları göster" : "Show earlier entries"} ({filteredEvents.length - visibleRows})</button>}
+                        {filteredEvents.length > visibleRows && <button onClick={() => setVisibleRows(n => n + 300)}>{t.showEarlier} ({filteredEvents.length - visibleRows})</button>}
                         {filteredEvents.slice(-visibleRows).map((ev) => (
                           <div
                             key={ev.id}
@@ -1245,6 +1243,17 @@ export default function App() {
         onConfirm={handleConfirmRollback}
       />
       )}
+
+      <ConfirmModal
+        open={killTarget !== null}
+        lang={resolvedLang}
+        title={t.killTitle}
+        description={t.killDesc}
+        confirmLabel={busyAction ? t.killing : t.killButton}
+        busy={busyAction}
+        onClose={() => setKillTarget(null)}
+        onConfirm={() => killTarget && handleKill(killTarget)}
+      />
 
       <ConfirmModal
         open={deleteTarget !== null}

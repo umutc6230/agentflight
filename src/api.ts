@@ -355,6 +355,8 @@ export interface ActiveAgentInfo {
   cwd: string;
   session_id: string;
   started_at: string;
+  child_count: number;
+  alert_count: number;
 }
 
 export interface WatcherStatus {
@@ -365,7 +367,7 @@ export interface WatcherStatus {
 
 export async function getWatcherStatus(): Promise<WatcherStatus> {
   if (!isTauriRuntime()) {
-    return { enabled: true, active_agents: [], last_scan_at: null };
+    return { enabled: false, active_agents: [], last_scan_at: null };
   }
   return invoke<WatcherStatus>("get_watcher_status");
 }

@@ -27,6 +27,21 @@ impl CustomRules {
         Ok(Self(rules))
     }
 
+    /// Ozel kurallari dosya farki metinlerine uygular; maskelenen sayisini dondurur.
+    pub(crate) fn apply_to_changes(&self, changes: &mut [crate::db::FileChangeRecord]) -> usize {
+        let mut total = 0;
+        for change in changes {
+            for text in [&mut change.before_content, &mut change.after_content].into_iter().flatten() {
+                let mut result = MaskResult { text: std::mem::take(text), count: 0 };
+                self.apply(&mut result);
+                *text = result.text;
+                total += result.count;
+                change.has_masked_secrets |= result.count > 0;
+            }
+        }
+        total
+    }
+
     pub(crate) fn apply(&self, result: &mut MaskResult) {
         for rule in &self.0 {
             let masked = rule.replace_all(&result.text, |_: &regex::Captures| {

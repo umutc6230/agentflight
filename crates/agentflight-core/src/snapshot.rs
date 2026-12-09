@@ -518,10 +518,8 @@ fn apply_rollback(db: &Database, change: &FileChangeRecord, action: RollbackActi
         RollbackAction::Write(p, bytes) => atomic_write(&p, &bytes)?,
     }
     db.mark_file_change_rolled_back(change.id)?;
-    let seq = db.next_event_seq(&change.session_id)?;
-    db.append_event(
+    db.append_event_next(
         &change.session_id,
-        seq,
         &Utc::now().to_rfc3339(),
         "system",
         &format!("Guvenli geri alma tamamlandi: {}", change.rel_path),

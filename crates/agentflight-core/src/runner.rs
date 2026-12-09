@@ -235,6 +235,22 @@ fn build_command(opts: &RunOptions, cwd: &Path) -> Command {
     cmd
 }
 
+/// AgentFlight'in kendi dosyalari (DB, WAL, yedekler); calisma dizinindeyse izlenmez.
+pub(crate) fn own_files(db_path: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| {
+            let mut os = db_path.as_os_str().to_owned();
+            os.push(suffix);
+            PathBuf::from(os)
+        })
+        .collect();
+    if let Some(parent) = db_path.parent() {
+        out.push(parent.join("blobs"));
+    }
+    out
+}
+
 /// Alt sureci ve (Windows'ta) tum alt agacini sonlandirir.
 #[cfg(unix)]
 fn separate_process_group(opts: &RunOptions) -> bool {
@@ -307,18 +323,7 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
         masked_secret_count: masked_cmd.count as i64,
     })?;
 
-    // AgentFlight'in kendi dosyalari (DB, WAL, yedekler) calisma dizinindeyse izlenmez
-    let mut exclude: Vec<PathBuf> = ["", "-wal", "-shm", "-journal"]
-        .iter()
-        .map(|suffix| {
-            let mut os = db_path.as_os_str().to_owned();
-            os.push(suffix);
-            PathBuf::from(os)
-        })
-        .collect();
-    if let Some(blobs) = db.blob_dir() {
-        exclude.push(blobs.to_path_buf());
-    }
+    let exclude = own_files(db_path);
 
     let writer = Arc::new(EventWriter {
         db: Mutex::new(db),
@@ -467,15 +472,7 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
     for warning in after.warnings() { writer.emit("system", &warning, true); }
     let incomplete_scan = before.truncated || after.truncated || before.unreadable + after.unreadable > 0;
     let (mut file_changes, mut diff_masked) = compute_file_changes(&session_id, &before, &after);
-    for change in &mut file_changes {
-        for text in [&mut change.before_content, &mut change.after_content].into_iter().flatten() {
-            let mut result = crate::MaskResult { text: std::mem::take(text), count: 0 };
-            writer.custom.apply(&mut result);
-            *text = result.text;
-            diff_masked += result.count;
-            change.has_masked_secrets |= result.count > 0;
-        }
-    }
+    diff_masked += writer.custom.apply_to_changes(&mut file_changes);
     let total_masked = masked_counter.load(Ordering::Relaxed) + diff_masked;
 
     {

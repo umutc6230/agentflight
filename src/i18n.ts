@@ -117,6 +117,24 @@ const TR = {
   deleteConfirmDesc:
     "Gunluk, dosya farklari ve geri alma yedekleri kalici olarak silinir. Calisma dizinindeki dosyalara dokunulmaz.",
   deleting: "Siliniyor...",
+  statusKilled: "Acil durduruldu",
+  killButton: "Acil Durdur + Geri Al",
+  killTitle: "Ajan acil durdurulsun mu?",
+  killDesc:
+    "Ajanin tum surec agaci hemen sonlandirilir, bu ucusta yaptigi dosya degisiklikleri kaydedilip yedeklerinden geri alinir. Ajanin yarim kalan isi kaybolur.",
+  killing: "Durduruluyor...",
+  killDone: "Ajan durduruldu, geri alinan dosya",
+  autoWatchOn: "Otomatik ajan izleme acildi.",
+  autoWatchOff: "Otomatik ajan izleme kapatildi.",
+  autoWatchHint:
+    "Calisan Claude/Codex/OpenCode CLI ajanlarini otomatik kaydet (surec listesi, Claude transcript'leri ve ag baglantilari okunur)",
+  autoActive: "aktif",
+  autoOff: "Kapali",
+  chainOk: "Zincir OK",
+  chainBroken: "Zincir bozuk",
+  chainOkTitle: "Olay kayitlari SHA-256 zinciriyle tutarli; kayit silinmesi/bozulmasi gorulmedi",
+  chainBrokenTitle: "Olay zinciri bu kayitta kopuyor; kayit degismis ya da silinmis olabilir",
+  showEarlier: "Onceki kayitlari goster",
   deletePermanent: "Kalici Olarak Sil",
 };
 
@@ -216,6 +234,24 @@ const EN: typeof TR = {
   deleteConfirmDesc:
     "Logs, file diffs and rollback backups are deleted permanently. Files in the workspace are not touched.",
   deleting: "Deleting...",
+  statusKilled: "Killed",
+  killButton: "Kill + Rollback",
+  killTitle: "Kill this agent now?",
+  killDesc:
+    "The agent's whole process tree is terminated, the file changes it made in this flight are recorded and restored from backup. Its unfinished work is lost.",
+  killing: "Killing...",
+  killDone: "Agent killed, files rolled back",
+  autoWatchOn: "Auto-watch enabled.",
+  autoWatchOff: "Auto-watch paused.",
+  autoWatchHint:
+    "Automatically record running Claude/Codex/OpenCode CLI agents (reads the process list, Claude transcripts and network connections)",
+  autoActive: "active",
+  autoOff: "Off",
+  chainOk: "Chain OK",
+  chainBroken: "Chain broken",
+  chainOkTitle: "Event records match their SHA-256 chain; no deleted or altered entries seen",
+  chainBrokenTitle: "The event chain breaks at this entry; it may have been altered or deleted",
+  showEarlier: "Show earlier entries",
   deletePermanent: "Delete Permanently",
 };
 

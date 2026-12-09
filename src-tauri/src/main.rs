@@ -121,8 +121,10 @@ struct AppSettings {
     auto_watch: bool,
 }
 
+/// Arka plan izleme bilgisayardaki tum ajan sureclerini ve Claude transcript'lerini okur:
+/// kullanici acikca acmadikca kapali.
 fn default_auto_watch() -> bool {
-    true
+    false
 }
 
 #[tauri::command]
@@ -135,11 +137,11 @@ fn set_watcher_enabled(enabled: bool, watcher: State<'_, AutoWatcher>) -> Watche
     watcher.set_enabled(enabled);
     let mut s = get_settings();
     s.auto_watch = enabled;
-    let _ = save_settings(s);
+    let _ = write_settings(&s);
     watcher.status()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn kill_and_rollback(
     session_id: String,
     force: bool,
@@ -150,7 +152,7 @@ fn kill_and_rollback(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn verify_session_integrity(session_id: String) -> Result<ChainVerification, String> {
     let db = Database::open(&default_db_path()).map_err(|e| e.to_string())?;
     db.verify_session_integrity(&session_id)
@@ -162,7 +164,7 @@ impl Default for AppSettings {
         Self {
             theme: "system".to_string(),
             language: "system".to_string(),
-            auto_watch: true,
+            auto_watch: default_auto_watch(),
         }
     }
 }
@@ -183,13 +185,19 @@ fn get_settings() -> AppSettings {
         .unwrap_or_default()
 }
 
+/// Arayuz yalniz tema ve dili kaydeder; izleme ayari set_watcher_enabled ile degisir.
 #[tauri::command]
-fn save_settings(settings: AppSettings) -> Result<(), String> {
+fn save_settings(mut settings: AppSettings) -> Result<(), String> {
+    settings.auto_watch = get_settings().auto_watch;
+    write_settings(&settings)
+}
+
+fn write_settings(settings: &AppSettings) -> Result<(), String> {
     let path = settings_file_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())
 }
 

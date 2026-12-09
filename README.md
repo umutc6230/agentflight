@@ -25,8 +25,8 @@
 
 ## Features
 
-- **Zero-Setup Auto-Watch:** Detects running `claude`, `codex`, and `opencode` processes in the background every 3 seconds, snapshots their workspace automatically, and records file changes on exit without needing a manual wrapper.
-- **Claude Code Transcript Harvesting:** Automatically reads active Claude Code session transcripts (`~/.claude/projects/*.jsonl`) to surface tool calls and errors in the live timeline.
+- **Zero-Setup Auto-Watch (opt-in, off by default):** Detects running `claude`, `codex`, and `opencode` CLI processes every 3 seconds, snapshots their workspace, and records file changes with raw backups when the agent exits. Agents started from an AgentFlight flight are not recorded twice. A **Kill + Rollback** button (with confirmation) stops a tracked agent's whole process tree, records what it changed, and restores the files.
+- **Claude Code Transcript Harvesting:** While Auto-Watch is on, reads only the transcript of the tracked agent's own workspace (`~/.claude/projects/<workspace>/*.jsonl`), incrementally, to surface tool calls and errors in the live timeline. Output is masked like any other event.
 - **Universal CLI Wrapper & Built-in Profiles:** Wrap `claude`, `codex`, `opencode`, or any custom CLI command via `agentflight-cli` or directly from the desktop UI (when Auto-Watch is paused).
 - **Automatic Secret Redaction:** Masks API keys (`sk-ant-...`, `sk-or-v1-...`, `sk-proj-...`, `ghp_...`, `AIza...`, `AKIA...`), Bearer tokens, JWTs, `.env`/JSON/YAML credentials (`API_KEY=`, `"apiKey":`, `password:`), URL passwords, and PEM private keys (including keys printed across several output lines) into `[MASKED:...]` before writing to SQLite.
 - **Live Log Streaming:** Output appears in the desktop app while the agent runs, with a **Stop** button. Non-UTF-8 output (for example Turkish `cmd` output) is decoded instead of being dropped.
