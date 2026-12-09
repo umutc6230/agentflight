@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityAlert {
@@ -90,12 +89,13 @@ pub fn snapshot_process_connections(pids: &HashSet<u32>) -> Vec<NetworkConnectio
         return Vec::new();
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut out = Vec::new();
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(output) = Command::new("netstat")
+        if let Ok(output) = std::process::Command::new("netstat")
             .args(["-ano", "-p", "TCP"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
