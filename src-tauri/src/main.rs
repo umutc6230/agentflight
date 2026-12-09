@@ -2,8 +2,8 @@
 
 use agentflight_core::{
     compute_line_diff, default_db_path, export_session, rollback_file_change, rollback_session,
-    run_wrapped_command, split_command_line, AgentProfile, BuiltinProfile, Database, DiffLine,
-    EventRecord, FileChangeRecord, RunOptions, RunResult, SessionSummary,
+    run_wrapped_command, split_command_line, AgentProfile, AutoWatcher, BuiltinProfile, Database,
+    DiffLine, EventRecord, FileChangeRecord, RunOptions, RunResult, SessionSummary, WatcherStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -116,6 +116,26 @@ fn quit_app(app: AppHandle) {
 struct AppSettings {
     theme: String,
     language: String,
+    #[serde(default = "default_auto_watch")]
+    auto_watch: bool,
+}
+
+fn default_auto_watch() -> bool {
+    true
+}
+
+#[tauri::command]
+fn get_watcher_status(watcher: State<'_, AutoWatcher>) -> WatcherStatus {
+    watcher.status()
+}
+
+#[tauri::command]
+fn set_watcher_enabled(enabled: bool, watcher: State<'_, AutoWatcher>) -> WatcherStatus {
+    watcher.set_enabled(enabled);
+    let mut s = get_settings();
+    s.auto_watch = enabled;
+    let _ = save_settings(s);
+    watcher.status()
 }
 
 impl Default for AppSettings {
@@ -123,6 +143,7 @@ impl Default for AppSettings {
         Self {
             theme: "system".to_string(),
             language: "system".to_string(),
+            auto_watch: true,
         }
     }
 }
@@ -344,6 +365,7 @@ fn main() {
             pinned: AtomicBool::new(false),
         })
         .manage(FlightState::default())
+        .manage(AutoWatcher::start(default_db_path(), get_settings().auto_watch))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             // Ilk acilista sag-alt koseye yerlestir
@@ -409,6 +431,8 @@ fn main() {
             quit_app,
             get_settings,
             save_settings,
+            get_watcher_status,
+            set_watcher_enabled,
             get_db_path,
             list_profiles,
             list_sessions,

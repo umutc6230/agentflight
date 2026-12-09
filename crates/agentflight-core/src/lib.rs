@@ -8,6 +8,7 @@ pub mod profiles;
 pub mod runner;
 pub mod secret;
 pub mod snapshot;
+pub mod watcher;
 
 pub use cmdline::split_command_line;
 pub use db::{Database, EventRecord, FileChangeRecord, SessionRecord, SessionSummary};
@@ -21,6 +22,7 @@ pub use snapshot::{
     capture_snapshot, compute_file_changes, rollback_file_change, rollback_session, FileSnapshot,
     Snapshot,
 };
+pub use watcher::{ActiveAgentInfo, AutoWatcher, WatcherStatus};
 
 use std::path::{Path, PathBuf};
 

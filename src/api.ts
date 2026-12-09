@@ -349,6 +349,34 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
   }
 }
 
+export interface ActiveAgentInfo {
+  pid: number;
+  profile: string;
+  cwd: string;
+  session_id: string;
+  started_at: string;
+}
+
+export interface WatcherStatus {
+  enabled: boolean;
+  active_agents: ActiveAgentInfo[];
+  last_scan_at: string | null;
+}
+
+export async function getWatcherStatus(): Promise<WatcherStatus> {
+  if (!isTauriRuntime()) {
+    return { enabled: true, active_agents: [], last_scan_at: null };
+  }
+  return invoke<WatcherStatus>("get_watcher_status");
+}
+
+export async function setWatcherEnabled(enabled: boolean): Promise<WatcherStatus> {
+  if (!isTauriRuntime()) {
+    return { enabled, active_agents: [], last_scan_at: null };
+  }
+  return invoke<WatcherStatus>("set_watcher_enabled", { enabled });
+}
+
 export async function previewRollback(sessionId: string, changeId?: number): Promise<string[]> {
   return isTauriRuntime() ? invoke("preview_rollback", { sessionId, changeId }) : [];
 }

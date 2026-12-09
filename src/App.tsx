@@ -35,6 +35,7 @@ import {
   getFileDiff,
   getSessionDetail,
   getSettings,
+  getWatcherStatus,
   hideWindow,
   listProfiles,
   listSessions,
@@ -46,10 +47,12 @@ import {
   previewRollback,
   runningFlights,
   saveSettings,
+  setWatcherEnabled,
   startFlight,
   stopFlight,
   toggleExpandWindow,
   togglePinWindow,
+  type WatcherStatus,
 } from "./api";
 import {
   AboutModal,
@@ -176,6 +179,11 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [onlyErrors, setOnlyErrors] = useState(false);
   const [dbPath, setDbPath] = useState("");
+  const [watcherStatus, setWatcherStatus] = useState<WatcherStatus>({
+    enabled: true,
+    active_agents: [],
+    last_scan_at: null,
+  });
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [isPinned, setIsPinned] = useState(false);
@@ -297,6 +305,18 @@ export default function App() {
 
   useEffect(() => {
     refreshSessions(false);
+    getWatcherStatus().then(setWatcherStatus).catch(() => {});
+    const timer = window.setInterval(() => {
+      getWatcherStatus()
+        .then((st) => {
+          setWatcherStatus(st);
+          if (st.enabled) {
+            refreshSessions(true);
+          }
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -620,14 +640,53 @@ export default function App() {
               isCompactLayout ? "w-full" : "w-80 shrink-0 border-r border-slate-200 dark:border-slate-800/90"
             }`}
           >
-            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800/80 px-3 py-2">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800/80 px-3 py-2">
               <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 {t.flightsCount} ({sessions.length})
               </span>
-              <span className="inline-flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400">
-                <ShieldCheck className="h-3 w-3" />
-                {t.maskingActive}
-              </span>
+              <button
+                onClick={async () => {
+                  const next = await setWatcherEnabled(!watcherStatus.enabled);
+                  setWatcherStatus(next);
+                  showToast(
+                    "info",
+                    next.enabled
+                      ? resolvedLang === "tr"
+                        ? "Otomatik ajan izleme acildi."
+                        : "Auto-watch enabled."
+                      : resolvedLang === "tr"
+                      ? "Otomatik ajan izleme kapatildi."
+                      : "Auto-watch paused."
+                  );
+                }}
+                title={
+                  resolvedLang === "tr"
+                    ? "Calisan Claude/Codex/OpenCode ajanlarini otomatik takip et"
+                    : "Automatically track running Claude/Codex/OpenCode agents"
+                }
+                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                  watcherStatus.enabled
+                    ? watcherStatus.active_agents.length > 0
+                      ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                    : "border-slate-300 dark:border-slate-700 bg-slate-200/60 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    watcherStatus.enabled
+                      ? watcherStatus.active_agents.length > 0
+                        ? "animate-pulse bg-amber-500"
+                        : "bg-emerald-500"
+                      : "bg-slate-400"
+                  }`}
+                />
+                {watcherStatus.enabled
+                  ? watcherStatus.active_agents.length > 0
+                    ? `Auto: ${watcherStatus.active_agents.length} ${resolvedLang === "tr" ? "aktif" : "active"}`
+                    : `Auto-Watch`
+                  : `Auto: ${resolvedLang === "tr" ? "Kapali" : "Off"}`}
+              </button>
             </div>
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
