@@ -37,6 +37,7 @@ import {
   getSettings,
   getWatcherStatus,
   hideWindow,
+  killAndRollback,
   listProfiles,
   listSessions,
   onFlightEvent,
@@ -52,6 +53,8 @@ import {
   stopFlight,
   toggleExpandWindow,
   togglePinWindow,
+  verifySessionIntegrity,
+  type ChainVerification,
   type WatcherStatus,
 } from "./api";
 import {
@@ -184,6 +187,7 @@ export default function App() {
     active_agents: [],
     last_scan_at: null,
   });
+  const [integrity, setIntegrity] = useState<ChainVerification | null>(null);
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [isPinned, setIsPinned] = useState(false);
@@ -396,6 +400,16 @@ export default function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (selectedId) {
+      verifySessionIntegrity(selectedId)
+        .then(setIntegrity)
+        .catch(() => setIntegrity(null));
+    } else {
+      setIntegrity(null);
+    }
+  }, [selectedId, detail?.events.length]);
 
   // CLI'dan baslatilan ve hala calisan oturumlar icin hafif yoklama
   const hasExternalRunning = sessions.some(
@@ -811,6 +825,48 @@ export default function App() {
                       <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                         #{detail.summary.session.id.slice(0, 8)}
                       </span>
+                      {integrity && integrity.checked_count > 0 && (
+                        <span
+                          title={
+                            integrity.valid
+                              ? `SHA-256 hash zinciri dogrulandi (${integrity.checked_count} olay)`
+                              : `Butunluk ihlali tespit edildi (seq #${integrity.broken_at_seq})`
+                          }
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold ${
+                            integrity.valid
+                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                              : "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                          }`}
+                        >
+                          <ShieldCheck className="h-3 w-3" />
+                          {integrity.valid ? "SHA-256 OK" : "IHLAL!"}
+                        </span>
+                      )}
+                      {watcherStatus.active_agents.some(
+                        (a) => a.session_id === detail.summary.session.id
+                      ) && (
+                        <button
+                          onClick={async () => {
+                            try {
+                              const rolled = await killAndRollback(detail.summary.session.id, false);
+                              showToast(
+                                "info",
+                                resolvedLang === "tr"
+                                  ? `Ajan sonlandirildi ve ${rolled} dosya geri alindi.`
+                                  : `Agent killed and ${rolled} files rolled back.`
+                              );
+                              await refreshSessions(true);
+                              await loadDetail(detail.summary.session.id);
+                            } catch (err) {
+                              showToast("error", String(err));
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500"
+                        >
+                          <Ban className="h-3 w-3" />
+                          {resolvedLang === "tr" ? "Acil Durdur + Geri Al" : "Kill + Rollback"}
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1.5">

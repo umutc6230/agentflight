@@ -7,6 +7,7 @@ pub mod export;
 pub mod profiles;
 pub mod runner;
 pub mod secret;
+pub mod security;
 pub mod snapshot;
 pub mod watcher;
 
@@ -18,6 +19,10 @@ pub use export::{export_session, SessionExport};
 pub use profiles::{AgentProfile, BuiltinProfile};
 pub use runner::{run_wrapped_command, EventSink, RunOptions, RunResult};
 pub use secret::{mask_secrets, LineMasker, MaskResult};
+pub use security::{
+    assess_command_risk, compute_event_hash, snapshot_process_connections, ChainVerification,
+    NetworkConnection, SecurityAlert,
+};
 pub use snapshot::{
     capture_snapshot, compute_file_changes, rollback_file_change, rollback_session, FileSnapshot,
     Snapshot,

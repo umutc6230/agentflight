@@ -246,6 +246,18 @@ impl Database {
             self.conn
                 .execute("ALTER TABLE sessions ADD COLUMN heartbeat_at TEXT", [])?;
         }
+
+        // v0.3 gocu: kurcalanamaz SHA-256 olay hash zinciri
+        let has_event_hash: bool = self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'event_hash'")?
+            .exists([])?;
+        if !has_event_hash {
+            self.conn
+                .execute("ALTER TABLE events ADD COLUMN prev_hash TEXT", [])?;
+            self.conn
+                .execute("ALTER TABLE events ADD COLUMN event_hash TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -337,12 +349,89 @@ impl Database {
         content: &str,
         is_error: bool,
     ) -> Result<i64> {
+        let prev_hash: String = self
+            .conn
+            .query_row(
+                "SELECT event_hash FROM events WHERE session_id = ?1 AND event_hash IS NOT NULL ORDER BY seq DESC, id DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "GENESIS".to_string());
+
+        let event_hash =
+            crate::security::compute_event_hash(&prev_hash, session_id, seq, kind, content);
+
         self.conn.execute(
-            "INSERT INTO events (session_id, seq, timestamp, kind, content, is_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![session_id, seq, timestamp, kind, content, is_error as i32],
+            "INSERT INTO events (session_id, seq, timestamp, kind, content, is_error, prev_hash, event_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                session_id,
+                seq,
+                timestamp,
+                kind,
+                content,
+                is_error as i32,
+                prev_hash,
+                event_hash
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Oturumdaki olaylarin SHA-256 hash zincirini dogrular.
+    pub fn verify_session_integrity(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::security::ChainVerification> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, kind, content, prev_hash, event_hash
+             FROM events WHERE session_id = ?1 ORDER BY seq ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+
+        let mut expected_prev = "GENESIS".to_string();
+        let mut checked = 0usize;
+
+        for row in rows {
+            let (seq, kind, content, prev_hash, event_hash) = row?;
+            let (Some(ph), Some(eh)) = (prev_hash, event_hash) else {
+                // Eski surumden kalan hash'siz kayitlari atla
+                continue;
+            };
+            checked += 1;
+            if ph != expected_prev {
+                return Ok(crate::security::ChainVerification {
+                    valid: false,
+                    checked_count: checked,
+                    broken_at_seq: Some(seq),
+                });
+            }
+            let recomputed =
+                crate::security::compute_event_hash(&ph, session_id, seq, &kind, &content);
+            if recomputed != eh {
+                return Ok(crate::security::ChainVerification {
+                    valid: false,
+                    checked_count: checked,
+                    broken_at_seq: Some(seq),
+                });
+            }
+            expected_prev = eh;
+        }
+
+        Ok(crate::security::ChainVerification {
+            valid: true,
+            checked_count: checked,
+            broken_at_seq: None,
+        })
     }
 
     pub fn next_event_seq(&self, session_id: &str) -> Result<i64> {

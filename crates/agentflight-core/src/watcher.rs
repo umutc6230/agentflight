@@ -1,11 +1,15 @@
 use crate::db::{Database, SessionRecord};
+use crate::error::{AgentFlightError, Result};
 use crate::secret::mask_secrets;
-use crate::snapshot::{capture_snapshot, compute_file_changes, Snapshot};
+use crate::security::{assess_command_risk, snapshot_process_connections, NetworkConnection};
+use crate::snapshot::{capture_snapshot, compute_file_changes, rollback_session, Snapshot};
 use chrono::Utc;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,6 +24,8 @@ pub struct ActiveAgentInfo {
     pub cwd: String,
     pub session_id: String,
     pub started_at: String,
+    pub child_count: usize,
+    pub alert_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +45,10 @@ struct TrackedAgent {
     before_snapshot: Snapshot,
     masked_count: usize,
     transcript_lines_seen: usize,
+    seen_child_pids: HashSet<u32>,
+    seen_connections: HashSet<NetworkConnection>,
+    alert_count: usize,
+    _fs_watcher: Option<RecommendedWatcher>,
 }
 
 /// Bir surecin izlenecek AI kodlama ajani olup olmadigini belirler.
@@ -46,7 +56,6 @@ pub fn detect_agent_profile(name: &str, cmdline: &str) -> Option<&'static str> {
     let n = name.to_ascii_lowercase();
     let c = cmdline.to_ascii_lowercase();
 
-    // Kendi surecimizi veya masustu Electron uygulamalarini haric tut
     if n.contains("agentflight") || c.contains("agentflight") {
         return None;
     }
@@ -57,7 +66,9 @@ pub fn detect_agent_profile(name: &str, cmdline: &str) -> Option<&'static str> {
     if n == "claude.exe"
         || n == "claude"
         || (n.starts_with("node")
-            && (c.contains("claude-code") || c.contains("@anthropic-ai\\claude-code") || c.contains("@anthropic-ai/claude-code")))
+            && (c.contains("claude-code")
+                || c.contains("@anthropic-ai\\claude-code")
+                || c.contains("@anthropic-ai/claude-code")))
     {
         return Some("claude");
     }
@@ -65,7 +76,9 @@ pub fn detect_agent_profile(name: &str, cmdline: &str) -> Option<&'static str> {
     if n == "codex.exe"
         || n == "codex"
         || (n.starts_with("node")
-            && (c.contains("@openai\\codex") || c.contains("@openai/codex") || c.contains("\\codex\\")))
+            && (c.contains("@openai\\codex")
+                || c.contains("@openai/codex")
+                || c.contains("\\codex\\")))
     {
         return Some("codex");
     }
@@ -95,6 +108,100 @@ fn is_valid_workspace(path: &Path) -> bool {
     true
 }
 
+fn should_ignore_live_path(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    s.contains("\\.git\\")
+        || s.contains("/.git/")
+        || s.contains("\\node_modules\\")
+        || s.contains("\\target\\")
+        || s.contains("\\.venv\\")
+        || s.contains("agentflight.db")
+        || s.contains(".agentflight.tmp")
+}
+
+/// Verilen klasor icin gercek zamanli dosya izleyici baslatir.
+fn spawn_live_fs_watcher(
+    cwd: PathBuf,
+    db_path: PathBuf,
+    session_id: String,
+) -> Option<RecommendedWatcher> {
+    let cwd_for_cb = cwd.clone();
+    let mut watcher = notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
+        let Ok(event) = res else { return };
+        let label = match event.kind {
+            EventKind::Create(_) => "CREATE",
+            EventKind::Modify(_) => "MODIFY",
+            EventKind::Remove(_) => "DELETE",
+            _ => return,
+        };
+        for p in event.paths {
+            if should_ignore_live_path(&p) {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(&cwd_for_cb)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+            if let Ok(db) = Database::open(&db_path) {
+                if let Ok(seq) = db.next_event_seq(&session_id) {
+                    let _ = db.append_event(
+                        &session_id,
+                        seq,
+                        &Utc::now().to_rfc3339(),
+                        "file_live",
+                        &format!("[LIVE:{}] {}", label, rel),
+                        false,
+                    );
+                }
+            }
+        }
+    })
+    .ok()?;
+
+    watcher.watch(&cwd, RecursiveMode::Recursive).ok()?;
+    Some(watcher)
+}
+
+/// Kok PID'in tum alt sureclerini ozyinelemeli bulur.
+fn collect_descendants(sys: &System, root_pid: u32) -> Vec<(u32, String, String)> {
+    let mut by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, proc_info) in sys.processes() {
+        if let Some(ppid) = proc_info.parent() {
+            by_parent
+                .entry(ppid.as_u32())
+                .or_default()
+                .push(pid.as_u32());
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut stack = vec![root_pid];
+    let mut visited = HashSet::new();
+    visited.insert(root_pid);
+
+    while let Some(curr) = stack.pop() {
+        if let Some(children) = by_parent.get(&curr) {
+            for &child_pid in children {
+                if visited.insert(child_pid) {
+                    stack.push(child_pid);
+                    if let Some(p) = sys.process(sysinfo::Pid::from_u32(child_pid)) {
+                        let name = p.name().to_string_lossy().into_owned();
+                        let cmd = p
+                            .cmd()
+                            .iter()
+                            .map(|s| s.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        result.push((child_pid, name, cmd));
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
 /// Claude Code yerel oturum (.jsonl) dosyalarindan son arac/hata satirlarini ceker.
 fn harvest_claude_transcript(
     started_sys_time: SystemTime,
@@ -110,7 +217,6 @@ fn harvest_claude_transcript(
         return out;
     }
 
-    // Oturum basladiktan sonra degismis en guncel .jsonl dosyasini bul
     let mut latest_file: Option<(SystemTime, PathBuf)> = None;
     if let Ok(entries) = fs::read_dir(&projects_dir) {
         for entry in entries.flatten() {
@@ -150,13 +256,6 @@ fn harvest_claude_transcript(
 
     for line in &lines[*already_seen..] {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-            let is_err = val
-                .get("is_error")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || line.to_ascii_lowercase().contains("\"error\"");
-
-            // Tool use veya hata ozeti cikar
             if let Some(msg) = val.get("message").and_then(|m| m.get("content")) {
                 if let Some(arr) = msg.as_array() {
                     for item in arr {
@@ -179,7 +278,9 @@ fn harvest_claude_transcript(
                                 format!("[Claude Tool: {}] {}", tool_name, input_preview),
                                 false,
                             ));
-                        } else if kind == "tool_result" && item.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                        } else if kind == "tool_result"
+                            && item.get("is_error").and_then(|v| v.as_bool()) == Some(true)
+                        {
                             let err_text = item
                                 .get("content")
                                 .and_then(|v| v.as_str())
@@ -193,13 +294,6 @@ fn harvest_claude_transcript(
                         }
                     }
                 }
-            } else if is_err {
-                let short = if line.len() > 200 {
-                    format!("{}...", &line[..200])
-                } else {
-                    line.to_string()
-                };
-                out.push(("error".to_string(), short, true));
             }
         }
     }
@@ -209,6 +303,7 @@ fn harvest_claude_transcript(
 }
 
 pub struct AutoWatcher {
+    db_path: PathBuf,
     enabled: Arc<AtomicBool>,
     status: Arc<Mutex<WatcherStatus>>,
 }
@@ -224,6 +319,7 @@ impl AutoWatcher {
 
         let enabled_bg = Arc::clone(&enabled);
         let status_bg = Arc::clone(&status);
+        let db_bg = db_path.clone();
 
         thread::spawn(move || {
             let mut sys = System::new();
@@ -267,7 +363,8 @@ impl AutoWatcher {
                                         });
                                         let display_cmd = format!("[AUTO] {}", masked_cmd.text);
 
-                                        if let Ok(db) = Database::open(&db_path) {
+                                        let mut alert_count = 0usize;
+                                        if let Ok(db) = Database::open(&db_bg) {
                                             let _ = db.create_session(&SessionRecord {
                                                 id: session_id.clone(),
                                                 agent_profile: profile.to_string(),
@@ -292,7 +389,26 @@ impl AutoWatcher {
                                                 ),
                                                 false,
                                             );
+                                            for alert in assess_command_risk(&masked_cmd.text) {
+                                                alert_count += 1;
+                                                if let Ok(seq) = db.next_event_seq(&session_id) {
+                                                    let _ = db.append_event(
+                                                        &session_id,
+                                                        seq,
+                                                        &started_at,
+                                                        "security_alert",
+                                                        &format!("[RISK:{}] {}", alert.category, alert.message),
+                                                        true,
+                                                    );
+                                                }
+                                            }
                                         }
+
+                                        let fs_watcher = spawn_live_fs_watcher(
+                                            cwd.to_path_buf(),
+                                            db_bg.clone(),
+                                            session_id.clone(),
+                                        );
 
                                         tracked.insert(
                                             pid_u32,
@@ -306,6 +422,10 @@ impl AutoWatcher {
                                                 before_snapshot: before_snap,
                                                 masked_count: masked_cmd.count,
                                                 transcript_lines_seen: 0,
+                                                seen_child_pids: HashSet::new(),
+                                                seen_connections: HashSet::new(),
+                                                alert_count,
+                                                _fs_watcher: fs_watcher,
                                             },
                                         );
                                     }
@@ -314,28 +434,88 @@ impl AutoWatcher {
                         }
                     }
 
-                    // Claude Code aktif oturumlarindan canli transcript olaylari cek
+                    // Aktif ajanlar: alt surec agaci, risk taramasi, ag baglantisi ve Claude transcript
                     for agent in tracked.values_mut() {
-                        if agent.profile == "claude" {
-                            let events = harvest_claude_transcript(
-                                agent.started_sys_time,
-                                &mut agent.transcript_lines_seen,
-                            );
-                            if !events.is_empty() {
-                                if let Ok(db) = Database::open(&db_path) {
-                                    for (kind, raw_text, is_err) in events {
-                                        let masked = mask_secrets(&raw_text);
-                                        agent.masked_count += masked.count;
+                        let descendants = collect_descendants(&sys, agent.pid);
+                        let mut family_pids = HashSet::new();
+                        family_pids.insert(agent.pid);
+
+                        if let Ok(db) = Database::open(&db_bg) {
+                            for (cpid, cname, ccmd) in &descendants {
+                                family_pids.insert(*cpid);
+                                if agent.seen_child_pids.insert(*cpid) {
+                                    let masked = mask_secrets(if ccmd.trim().is_empty() {
+                                        cname
+                                    } else {
+                                        ccmd
+                                    });
+                                    agent.masked_count += masked.count;
+                                    if let Ok(seq) = db.next_event_seq(&agent.session_id) {
+                                        let _ = db.append_event(
+                                            &agent.session_id,
+                                            seq,
+                                            &Utc::now().to_rfc3339(),
+                                            "child_process",
+                                            &format!("[PID:{}] {} -> {}", cpid, cname, masked.text),
+                                            false,
+                                        );
+                                    }
+                                    for alert in assess_command_risk(&masked.text) {
+                                        agent.alert_count += 1;
                                         if let Ok(seq) = db.next_event_seq(&agent.session_id) {
                                             let _ = db.append_event(
                                                 &agent.session_id,
                                                 seq,
                                                 &Utc::now().to_rfc3339(),
-                                                &kind,
-                                                &masked.text,
-                                                is_err,
+                                                "security_alert",
+                                                &format!(
+                                                    "[RISK:{}] {} (PID: {})",
+                                                    alert.category, alert.message, cpid
+                                                ),
+                                                true,
                                             );
                                         }
+                                    }
+                                }
+                            }
+
+                            // Dis ag baglantilari
+                            for conn in snapshot_process_connections(&family_pids) {
+                                if agent.seen_connections.insert(conn.clone()) {
+                                    if let Ok(seq) = db.next_event_seq(&agent.session_id) {
+                                        let _ = db.append_event(
+                                            &agent.session_id,
+                                            seq,
+                                            &Utc::now().to_rfc3339(),
+                                            "network",
+                                            &format!(
+                                                "[NET:{}] {}:{} (PID: {})",
+                                                conn.state, conn.remote_addr, conn.remote_port, conn.pid
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+
+                            // Claude Code transcript
+                            if agent.profile == "claude" {
+                                let events = harvest_claude_transcript(
+                                    agent.started_sys_time,
+                                    &mut agent.transcript_lines_seen,
+                                );
+                                for (kind, raw_text, is_err) in events {
+                                    let masked = mask_secrets(&raw_text);
+                                    agent.masked_count += masked.count;
+                                    if let Ok(seq) = db.next_event_seq(&agent.session_id) {
+                                        let _ = db.append_event(
+                                            &agent.session_id,
+                                            seq,
+                                            &Utc::now().to_rfc3339(),
+                                            &kind,
+                                            &masked.text,
+                                            is_err,
+                                        );
                                     }
                                 }
                             }
@@ -351,8 +531,9 @@ impl AutoWatcher {
 
                     for pid_u32 in finished_pids {
                         if let Some(agent) = tracked.remove(&pid_u32) {
-                            let after_snap = capture_snapshot(&agent.cwd, &[], Some(&agent.before_snapshot))
-                                .unwrap_or_default();
+                            let after_snap =
+                                capture_snapshot(&agent.cwd, &[], Some(&agent.before_snapshot))
+                                    .unwrap_or_default();
                             let (changes, diff_masked) = compute_file_changes(
                                 &agent.session_id,
                                 &agent.before_snapshot,
@@ -361,7 +542,7 @@ impl AutoWatcher {
                             let total_masked = agent.masked_count + diff_masked;
                             let ended_at = Utc::now().to_rfc3339();
 
-                            if let Ok(db) = Database::open(&db_path) {
+                            if let Ok(db) = Database::open(&db_bg) {
                                 for fc in &changes {
                                     let _ = db.insert_file_change(fc);
                                     if let Ok(seq) = db.next_event_seq(&agent.session_id) {
@@ -386,9 +567,11 @@ impl AutoWatcher {
                                         &ended_at,
                                         "system",
                                         &format!(
-                                            "[AUTO] Oturum tamamlandi (PID: {}) | {} dosya degisikligi",
+                                            "[AUTO] Oturum tamamlandi (PID: {}) | {} dosya | {} alt surec | {} uyari",
                                             agent.pid,
-                                            changes.len()
+                                            changes.len(),
+                                            agent.seen_child_pids.len(),
+                                            agent.alert_count
                                         ),
                                         false,
                                     );
@@ -404,7 +587,6 @@ impl AutoWatcher {
                         }
                     }
 
-                    // Durumu guncelle
                     if let Ok(mut st) = status_bg.lock() {
                         st.enabled = true;
                         st.last_scan_at = Some(Utc::now().to_rfc3339());
@@ -416,6 +598,8 @@ impl AutoWatcher {
                                 cwd: a.cwd.to_string_lossy().into_owned(),
                                 session_id: a.session_id.clone(),
                                 started_at: a.started_at.clone(),
+                                child_count: a.seen_child_pids.len(),
+                                alert_count: a.alert_count,
                             })
                             .collect();
                     }
@@ -427,7 +611,11 @@ impl AutoWatcher {
             }
         });
 
-        Self { enabled, status }
+        Self {
+            db_path,
+            enabled,
+            status,
+        }
     }
 
     pub fn set_enabled(&self, value: bool) {
@@ -447,6 +635,57 @@ impl AutoWatcher {
                 last_scan_at: None,
             })
     }
+
+    /// Acil Durdur + Aninda Geri Al (Kill Switch): ajanin surec agacini sonlandirir ve dosyalari geri alir.
+    pub fn kill_and_rollback(&self, session_id: &str, force: bool) -> Result<usize> {
+        let target_pid = self
+            .status()
+            .active_agents
+            .into_iter()
+            .find(|a| a.session_id == session_id)
+            .map(|a| a.pid);
+
+        if let Some(pid) = target_pid {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &pid.to_string()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            thread::sleep(Duration::from_millis(600));
+        }
+
+        let db = Database::open(&self.db_path)?;
+        if let Ok(seq) = db.next_event_seq(session_id) {
+            let _ = db.append_event(
+                session_id,
+                seq,
+                &Utc::now().to_rfc3339(),
+                "security_alert",
+                "[KILL SWITCH] Ajan surec agaci acil olarak sonlandirildi.",
+                true,
+            );
+        }
+
+        let rolled = rollback_session(&db, session_id, force).unwrap_or(0);
+        let _ = db.finish_session(
+            session_id,
+            &Utc::now().to_rfc3339(),
+            Some(-1),
+            "killed",
+            0,
+        );
+        if target_pid.is_none() && rolled == 0 {
+            return Err(AgentFlightError::NotFound(format!(
+                "Aktif ajan veya geri alinacak degisiklik bulunamadi: {}",
+                session_id
+            )));
+        }
+        Ok(rolled)
+    }
 }
 
 #[cfg(test)]
@@ -463,7 +702,10 @@ mod tests {
         assert_eq!(detect_agent_profile("opencode.exe", "opencode"), Some("opencode"));
         assert_eq!(detect_agent_profile("AgentFlight.exe", "AgentFlight.exe"), None);
         assert_eq!(
-            detect_agent_profile("claude.exe", "C:\\Program Files\\WindowsApps\\Claude_1.0\\claude.exe"),
+            detect_agent_profile(
+                "claude.exe",
+                "C:\\Program Files\\WindowsApps\\Claude_1.0\\claude.exe"
+            ),
             None
         );
     }

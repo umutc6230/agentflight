@@ -2,8 +2,9 @@
 
 use agentflight_core::{
     compute_line_diff, default_db_path, export_session, rollback_file_change, rollback_session,
-    run_wrapped_command, split_command_line, AgentProfile, AutoWatcher, BuiltinProfile, Database,
-    DiffLine, EventRecord, FileChangeRecord, RunOptions, RunResult, SessionSummary, WatcherStatus,
+    run_wrapped_command, split_command_line, AgentProfile, AutoWatcher, BuiltinProfile,
+    ChainVerification, Database, DiffLine, EventRecord, FileChangeRecord, RunOptions, RunResult,
+    SessionSummary, WatcherStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -136,6 +137,24 @@ fn set_watcher_enabled(enabled: bool, watcher: State<'_, AutoWatcher>) -> Watche
     s.auto_watch = enabled;
     let _ = save_settings(s);
     watcher.status()
+}
+
+#[tauri::command]
+fn kill_and_rollback(
+    session_id: String,
+    force: bool,
+    watcher: State<'_, AutoWatcher>,
+) -> Result<usize, String> {
+    watcher
+        .kill_and_rollback(&session_id, force)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn verify_session_integrity(session_id: String) -> Result<ChainVerification, String> {
+    let db = Database::open(&default_db_path()).map_err(|e| e.to_string())?;
+    db.verify_session_integrity(&session_id)
+        .map_err(|e| e.to_string())
 }
 
 impl Default for AppSettings {
@@ -433,6 +452,8 @@ fn main() {
             save_settings,
             get_watcher_status,
             set_watcher_enabled,
+            kill_and_rollback,
+            verify_session_integrity,
             get_db_path,
             list_profiles,
             list_sessions,

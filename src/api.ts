@@ -377,6 +377,24 @@ export async function setWatcherEnabled(enabled: boolean): Promise<WatcherStatus
   return invoke<WatcherStatus>("set_watcher_enabled", { enabled });
 }
 
+export interface ChainVerification {
+  valid: boolean;
+  checked_count: number;
+  broken_at_seq: number | null;
+}
+
+export async function killAndRollback(sessionId: string, force = false): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("kill_and_rollback", { sessionId, force });
+}
+
+export async function verifySessionIntegrity(sessionId: string): Promise<ChainVerification> {
+  if (!isTauriRuntime()) {
+    return { valid: true, checked_count: 0, broken_at_seq: null };
+  }
+  return invoke<ChainVerification>("verify_session_integrity", { sessionId });
+}
+
 export async function previewRollback(sessionId: string, changeId?: number): Promise<string[]> {
   return isTauriRuntime() ? invoke("preview_rollback", { sessionId, changeId }) : [];
 }
