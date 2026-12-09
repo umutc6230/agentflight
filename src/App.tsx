@@ -573,14 +573,16 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-0.5">
-          <button
-            onClick={() => setNewFlightOpen(true)}
-            title={t.newFlight}
-            className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
-          >
-            <Play className="h-3 w-3" />
-            {!isCompactLayout && <span>{t.newFlight}</span>}
-          </button>
+          {!watcherStatus.enabled && (
+            <button
+              onClick={() => setNewFlightOpen(true)}
+              title={t.newFlight}
+              className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
+            >
+              <Play className="h-3 w-3" />
+              {!isCompactLayout && <span>{t.newFlight}</span>}
+            </button>
+          )}
           <button
             onClick={() => refreshSessions(true)}
             disabled={loading}
