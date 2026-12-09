@@ -25,15 +25,17 @@
 
 ## Features
 
-- **Universal CLI Wrapper & Built-in Profiles:** Wrap `claude`, `codex`, `opencode`, or any custom CLI command via `agentflight-cli` or directly from the desktop UI.
+- **Zero-Setup Auto-Watch:** Detects running `claude`, `codex`, and `opencode` processes in the background every 3 seconds, snapshots their workspace automatically, and records file changes on exit without needing a manual wrapper.
+- **Claude Code Transcript Harvesting:** Automatically reads active Claude Code session transcripts (`~/.claude/projects/*.jsonl`) to surface tool calls and errors in the live timeline.
+- **Universal CLI Wrapper & Built-in Profiles:** Wrap `claude`, `codex`, `opencode`, or any custom CLI command via `agentflight-cli` or directly from the desktop UI (when Auto-Watch is paused).
 - **Automatic Secret Redaction:** Masks API keys (`sk-ant-...`, `sk-or-v1-...`, `sk-proj-...`, `ghp_...`, `AIza...`, `AKIA...`), Bearer tokens, JWTs, `.env`/JSON/YAML credentials (`API_KEY=`, `"apiKey":`, `password:`), URL passwords, and PEM private keys (including keys printed across several output lines) into `[MASKED:...]` before writing to SQLite.
 - **Live Log Streaming:** Output appears in the desktop app while the agent runs, with a **Stop** button. Non-UTF-8 output (for example Turkish `cmd` output) is decoded instead of being dropped.
 - **Before/After Workspace Diffs:** Captures SHA-256 workspace snapshots before and after each run and renders color-coded line diffs for created, modified, and deleted files.
 - **Error Timeline:** Isolates `stderr` and error-flagged events into a dedicated chronological timeline for rapid debugging.
 - **Safe Rollback with Conflict Protection:** Restores a single file or an entire session byte for byte from a local backup store (`data/blobs/`), including binary and non-UTF-8 files. Every file is checked first (SHA-256 against the post-run hash, deleted files re-created later, missing backups); preflight conflicts stop the operation before writes begin.
 - **Export & Retention:** Export a session as Markdown or JSON (masked content only) and prune old sessions.
-- **System Tray Popover + Expandable UI:** Lives quietly in the Windows system tray (`420 x 620` frameless bottom-right popover) with Pin and Expand (`1140 x 740`) controls for deep diff inspection.
-- **100% Portable:** Zero installation, zero registry writes, zero AppData pollution. Everything lives alongside the executable in `data/agentflight.db`.
+- **System Tray Popover + Themes & i18n:** Lives quietly in the Windows system tray (`420 x 620` frameless bottom-right popover) with Pin and Expand (`1140 x 740`) controls, **Light / Dark / System** themes, and **English / Turkish / System** language support.
+- **100% Portable:** Zero installation, zero registry writes, zero AppData pollution. Everything lives alongside the executable in `data/agentflight.db` and `data/settings.json`.
 
 ## Screenshots
 
