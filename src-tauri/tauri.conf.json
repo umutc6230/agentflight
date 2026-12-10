@@ -22,7 +22,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "resizable": true,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {

@@ -17,12 +17,15 @@ use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Size, State, WebviewWindow,
     WindowEvent,
 };
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
 
 const COMPACT_W: f64 = 420.0;
 const COMPACT_H: f64 = 620.0;
 const EXPANDED_W: f64 = 1140.0;
 const EXPANDED_H: f64 = 740.0;
+/// Oturum acilisinda baslatilinca pencere gosterilmez, tepside bekler.
+const AUTOSTART_ARG: &str = "--autostart";
 
 struct UiState {
     expanded: AtomicBool,
@@ -93,6 +96,7 @@ fn toggle_expand_window(window: WebviewWindow, state: State<'_, UiState>) -> boo
     apply_window_mode(&window, next);
     let _ = window.show();
     let _ = window.set_focus();
+    update_settings(|s| s.expanded = next);
     next
 }
 
@@ -100,6 +104,7 @@ fn toggle_expand_window(window: WebviewWindow, state: State<'_, UiState>) -> boo
 fn toggle_pin_window(state: State<'_, UiState>) -> bool {
     let next = !state.pinned.load(Ordering::Relaxed);
     state.pinned.store(next, Ordering::Relaxed);
+    update_settings(|s| s.pinned = next);
     next
 }
 
@@ -117,8 +122,32 @@ fn quit_app(app: AppHandle) {
 struct AppSettings {
     theme: String,
     language: String,
+    /// Auto-Watch'in son durumu (baslik cubugundaki dugme yazar).
     #[serde(default = "default_auto_watch")]
     auto_watch: bool,
+    /// Acilista Auto-Watch: "last" (son durum), "on" ya da "off".
+    #[serde(default = "default_auto_watch_startup")]
+    auto_watch_startup: String,
+    /// Bilgisayar acilinca (oturum acilisinda) tepside baslat.
+    #[serde(default)]
+    launch_at_login: bool,
+    /// Son pencere duzeni; acilista ayni haliyle gelir.
+    #[serde(default)]
+    expanded: bool,
+    #[serde(default)]
+    pinned: bool,
+}
+
+fn default_auto_watch_startup() -> String {
+    "last".to_string()
+}
+
+fn watch_on_startup(s: &AppSettings) -> bool {
+    match s.auto_watch_startup.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => s.auto_watch,
+    }
 }
 
 /// Arka plan izleme bilgisayardaki tum ajan sureclerini ve Claude transcript'lerini okur:
@@ -135,9 +164,7 @@ fn get_watcher_status(watcher: State<'_, AutoWatcher>) -> WatcherStatus {
 #[tauri::command]
 fn set_watcher_enabled(enabled: bool, watcher: State<'_, AutoWatcher>) -> WatcherStatus {
     watcher.set_enabled(enabled);
-    let mut s = get_settings();
-    s.auto_watch = enabled;
-    let _ = write_settings(&s);
+    update_settings(|s| s.auto_watch = enabled);
     watcher.status()
 }
 
@@ -165,6 +192,10 @@ impl Default for AppSettings {
             theme: "system".to_string(),
             language: "system".to_string(),
             auto_watch: default_auto_watch(),
+            auto_watch_startup: default_auto_watch_startup(),
+            launch_at_login: false,
+            expanded: false,
+            pinned: false,
         }
     }
 }
@@ -185,11 +216,35 @@ fn get_settings() -> AppSettings {
         .unwrap_or_default()
 }
 
-/// Arayuz yalniz tema ve dili kaydeder; izleme ayari set_watcher_enabled ile degisir.
+/// Arayuz tercihleri kaydeder; Auto-Watch durumu ve pencere duzeni kendi komutlarinda yazilir.
 #[tauri::command]
-fn save_settings(mut settings: AppSettings) -> Result<(), String> {
-    settings.auto_watch = get_settings().auto_watch;
+fn save_settings(app: AppHandle, mut settings: AppSettings) -> Result<(), String> {
+    let current = get_settings();
+    settings.auto_watch = current.auto_watch;
+    settings.expanded = current.expanded;
+    settings.pinned = current.pinned;
+    if settings.launch_at_login != current.launch_at_login {
+        set_launch_at_login(&app, settings.launch_at_login)
+            .map_err(|e| format!("Acilista baslatma ayarlanamadi: {e}"))?;
+    }
     write_settings(&settings)
+}
+
+fn set_launch_at_login(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let autolaunch = app.autolaunch();
+    if enabled {
+        autolaunch.enable().map_err(|e| e.to_string())
+    } else if autolaunch.is_enabled().unwrap_or(true) {
+        autolaunch.disable().map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn update_settings(change: impl FnOnce(&mut AppSettings)) {
+    let mut s = get_settings();
+    change(&mut s);
+    let _ = write_settings(&s);
 }
 
 fn write_settings(settings: &AppSettings) -> Result<(), String> {
@@ -386,18 +441,33 @@ fn export_session_file(app: AppHandle, session_id: String, format: String) -> Re
 }
 
 fn main() {
+    let settings = get_settings();
+    let from_autostart = std::env::args().any(|a| a == AUTOSTART_ARG);
     tauri::Builder::default()
         .manage(UiState {
-            expanded: AtomicBool::new(false),
-            pinned: AtomicBool::new(false),
+            expanded: AtomicBool::new(settings.expanded),
+            pinned: AtomicBool::new(settings.pinned),
         })
         .manage(FlightState::default())
-        .manage(AutoWatcher::start(default_db_path(), get_settings().auto_watch))
+        .manage(AutoWatcher::start(default_db_path(), watch_on_startup(&settings)))
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
-            // Ilk acilista sag-alt koseye yerlestir
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg(AUTOSTART_ARG) // macOS: varsayilan LaunchAgent
+                .build(),
+        )
+        .setup(move |app| {
+            // Portable klasor tasindiysa acilis kaydi yeni exe yoluna tazelenir
+            if settings.launch_at_login {
+                let _ = set_launch_at_login(app.handle(), true);
+            }
+            // Son pencere duzeniyle ac; oturum acilisinda tepside gizli bekle
             if let Some(window) = app.get_webview_window("main") {
-                position_bottom_right(&window);
+                apply_window_mode(&window, settings.expanded);
+                if !from_autostart {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
             }
 
             // Sistem tepsisi menusu ve ikonu
@@ -478,4 +548,29 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("AgentFlight Tauri uygulamasi baslatilamadi");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_file_gets_safe_defaults() {
+        let s: AppSettings =
+            serde_json::from_str(r#"{"theme":"dark","language":"tr","auto_watch":true}"#).unwrap();
+        assert_eq!(s.auto_watch_startup, "last");
+        assert!(!s.launch_at_login && !s.expanded && !s.pinned);
+        assert!(watch_on_startup(&s));
+    }
+
+    #[test]
+    fn startup_mode_overrides_last_watch_state() {
+        let mut s = AppSettings::default();
+        assert!(!watch_on_startup(&s));
+        s.auto_watch_startup = "on".into();
+        assert!(watch_on_startup(&s));
+        s.auto_watch = true;
+        s.auto_watch_startup = "off".into();
+        assert!(!watch_on_startup(&s));
+    }
 }

@@ -65,6 +65,7 @@ import {
   SettingsModal,
 } from "./components/Modals";
 import {
+  DEFAULT_SETTINGS,
   getDict,
   resolveLanguage,
   resolveTheme,
@@ -162,10 +163,7 @@ function renderMaskedContent(text: string): React.ReactNode {
 }
 
 export default function App() {
-  const [settings, setSettings] = useState<AppSettings>({
-    theme: "system",
-    language: "system",
-  });
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [systemDark, setSystemDark] = useState(() => resolveTheme("system") === "dark");
 
   const resolvedTheme: "dark" | "light" =
@@ -257,7 +255,13 @@ export default function App() {
 
   // Ayarlari yukle
   useEffect(() => {
-    getSettings().then(setSettings).catch(() => {});
+    getSettings()
+      .then((s) => {
+        setSettings(s);
+        setIsExpanded(!!s.expanded);
+        setIsPinned(!!s.pinned);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -275,11 +279,13 @@ export default function App() {
   }, []);
 
   const handleSettingsChange = async (next: AppSettings) => {
+    const prev = settings;
     setSettings(next);
     try {
       await saveSettings(next);
-    } catch {
-      // ignore
+    } catch (err) {
+      setSettings(prev);
+      showToast("error", `${t.settingsSaveError}: ${String(err)}`);
     }
   };
 

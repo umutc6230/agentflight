@@ -7,6 +7,8 @@ import {
   Monitor,
   Moon,
   Play,
+  Power,
+  Radar,
   RotateCcw,
   Settings,
   ShieldCheck,
@@ -16,7 +18,13 @@ import {
   X,
 } from "lucide-react";
 import type { AgentProfile } from "../types";
-import type { AppSettings, LanguagePreference, ResolvedLanguage, ThemePreference } from "../i18n";
+import type {
+  AppSettings,
+  LanguagePreference,
+  ResolvedLanguage,
+  ThemePreference,
+  WatchStartup,
+} from "../i18n";
 import { getDict } from "../i18n";
 import { openExternalUrl } from "../api";
 
@@ -287,6 +295,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: "en", label: t.langEn },
   ];
 
+  const watchModes: { id: WatchStartup; label: string }[] = [
+    { id: "last", label: t.watchStartupLast },
+    { id: "on", label: t.watchStartupOn },
+    { id: "off", label: t.watchStartupOff },
+  ];
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-3">
       <div className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f1623] p-4 shadow-2xl">
@@ -357,6 +371,66 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 );
               })}
             </div>
+          </div>
+
+          {/* Baslangic */}
+          <div className="border-t border-slate-200 dark:border-slate-800 pt-4">
+            <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              <Power className="h-3.5 w-3.5 text-amber-500" />
+              {t.startupLabel}
+            </div>
+            <button
+              role="switch"
+              aria-checked={settings.launch_at_login}
+              onClick={() => onChange({ ...settings, launch_at_login: !settings.launch_at_login })}
+              className="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 px-3 py-2 text-left transition hover:border-slate-300 dark:hover:border-slate-700"
+            >
+              <span>
+                <span className="block text-[11px] font-medium text-slate-800 dark:text-slate-200">
+                  {t.launchAtLogin}
+                </span>
+                <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                  {t.launchAtLoginHint}
+                </span>
+              </span>
+              <span
+                className={`relative h-5 w-9 shrink-0 rounded-full transition ${
+                  settings.launch_at_login ? "bg-amber-500" : "bg-slate-300 dark:bg-slate-700"
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${
+                    settings.launch_at_login ? "left-[18px]" : "left-0.5"
+                  }`}
+                />
+              </span>
+            </button>
+
+            <div className="mb-1.5 mt-3 flex items-center gap-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              <Radar className="h-3.5 w-3.5 text-amber-500" />
+              {t.watchStartupLabel}
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {watchModes.map((item) => {
+                const active = settings.auto_watch_startup === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => onChange({ ...settings, auto_watch_startup: item.id })}
+                    className={`rounded-xl border px-2.5 py-2 text-[11px] font-medium transition ${
+                      active
+                        ? "border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                        : "border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="mt-1.5 text-[10px] leading-snug text-slate-500 dark:text-slate-400">
+              {t.watchStartupHint}
+            </p>
           </div>
         </div>
 

@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type { AppSettings } from "./i18n";
+import { DEFAULT_SETTINGS, type AppSettings } from "./i18n";
 import type {
   AgentProfile,
   DiffLine,
@@ -331,11 +331,11 @@ export async function getSettings(): Promise<AppSettings> {
   }
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) return JSON.parse(raw) as AppSettings;
+    if (raw) return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<AppSettings>) };
   } catch {
     // ignore
   }
-  return { theme: "system", language: "system" };
+  return DEFAULT_SETTINGS;
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {

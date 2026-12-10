@@ -2,10 +2,24 @@ export type ThemePreference = "system" | "dark" | "light";
 export type LanguagePreference = "system" | "tr" | "en";
 export type ResolvedLanguage = "tr" | "en";
 
+export type WatchStartup = "last" | "on" | "off";
+
 export interface AppSettings {
   theme: ThemePreference;
   language: LanguagePreference;
+  launch_at_login: boolean;
+  auto_watch_startup: WatchStartup;
+  /** Son pencere duzeni; arka uc yazar, arayuz yalniz okur. */
+  expanded?: boolean;
+  pinned?: boolean;
 }
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  theme: "system",
+  language: "system",
+  launch_at_login: false,
+  auto_watch_startup: "last",
+};
 
 export function resolveLanguage(pref: LanguagePreference): ResolvedLanguage {
   if (pref === "tr" || pref === "en") return pref;
@@ -91,6 +105,15 @@ const TR = {
   langTr: "Turkce",
   langEn: "English",
   settingsSaved: "Ayarlar kaydedildi.",
+  startupLabel: "Baslangic",
+  launchAtLogin: "Bilgisayar acilinca baslat",
+  launchAtLoginHint: "Oturum acilinca tepside gizli baslar.",
+  watchStartupLabel: "Acilista Auto-Watch",
+  watchStartupLast: "Son durum",
+  watchStartupOn: "Acik",
+  watchStartupOff: "Kapali",
+  watchStartupHint: "Son durum: uygulama kapanirken nasilsa oyle acilir. Pencere boyutu ve sabitleme de hatirlanir.",
+  settingsSaveError: "Ayar kaydedilemedi",
   flightDonePrefix: "Ucus bitti",
   fileChangesWord: "dosya degisikligi",
   secretsMaskedWord: "sir maskelendi",
@@ -208,6 +231,15 @@ const EN: typeof TR = {
   langTr: "Turkce",
   langEn: "English",
   settingsSaved: "Settings saved.",
+  startupLabel: "Startup",
+  launchAtLogin: "Start with the computer",
+  launchAtLoginHint: "Starts hidden in the tray when you sign in.",
+  watchStartupLabel: "Auto-Watch on launch",
+  watchStartupLast: "Last state",
+  watchStartupOn: "On",
+  watchStartupOff: "Off",
+  watchStartupHint: "Last state: opens the way it was when the app closed. Window size and pin are remembered too.",
+  settingsSaveError: "Could not save setting",
   flightDonePrefix: "Flight finished",
   fileChangesWord: "file changes",
   secretsMaskedWord: "secrets masked",

@@ -35,7 +35,8 @@
 - **Safe Rollback with Conflict Protection:** Restores a single file or an entire session byte for byte from a local backup store (`data/blobs/`), including binary and non-UTF-8 files. Every file is checked first (SHA-256 against the post-run hash, deleted files re-created later, missing backups); preflight conflicts stop the operation before writes begin.
 - **Export & Retention:** Export a session as Markdown or JSON (masked content only) and prune old sessions.
 - **System Tray Popover + Themes & i18n:** Lives quietly in the Windows system tray (`420 x 620` frameless bottom-right popover) with Pin and Expand (`1140 x 740`) controls, **Light / Dark / System** themes, and **English / Turkish / System** language support.
-- **100% Portable:** Zero installation, zero registry writes, zero AppData pollution. Everything lives alongside the executable in `data/agentflight.db` and `data/settings.json`.
+- **Startup Settings:** Optional *Start with the computer* switch (opens hidden in the tray at sign-in; Windows `HKCU\...\Run`, macOS LaunchAgent, Linux `~/.config/autostart`), Auto-Watch on launch (*last state* / *on* / *off*), and the window size and pin are restored on every launch.
+- **100% Portable:** Zero installation, no AppData pollution. Everything lives alongside the executable in `data/agentflight.db` and `data/settings.json`. The only system entry is the startup entry, and only if you turn it on.
 
 ## Screenshots
 
