@@ -278,11 +278,16 @@ fn list_sessions(limit: Option<i64>) -> Result<Vec<SessionSummary>, String> {
 }
 
 #[tauri::command(async)]
+fn event_page(session_id: String, before: Option<(i64, i64)>, query: String, errors: bool) -> Result<Vec<EventRecord>, String> {
+    open_db()?.event_page(&session_id, before, &query, errors).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
 fn get_session_detail(session_id: String) -> Result<SessionDetail, String> {
     let db = open_db()?;
     Ok(SessionDetail {
         summary: db.get_session_summary(&session_id).map_err(|e| e.to_string())?,
-        events: db.list_events(&session_id).map_err(|e| e.to_string())?,
+        events: db.event_page(&session_id, None, "", false).map_err(|e| e.to_string())?,
         file_changes: db.list_file_changes(&session_id).map_err(|e| e.to_string())?,
     })
 }
@@ -386,11 +391,11 @@ fn running_flights(flights: State<'_, FlightState>) -> Result<Vec<String>, Strin
 }
 
 #[tauri::command(async)]
-fn preview_rollback(session_id: String, change_id: Option<i64>) -> Result<Vec<String>, String> {
+fn preview_rollback(session_id: String, change_id: Option<i64>, force: bool) -> Result<Vec<String>, String> {
     let db = open_db()?;
     let changes = db.list_file_changes(&session_id).map_err(|e| e.to_string())?;
     Ok(changes.iter().filter(|c| !c.rolled_back && change_id.is_none_or(|id| id == c.id))
-        .map(|c| match agentflight_core::snapshot::preview_rollback(&db, c, false) {
+        .map(|c| match agentflight_core::snapshot::preview_rollback(&db, c, force) {
             Ok(()) => format!("OK  {}", c.rel_path),
             Err(e) => format!("! {}: {}", c.rel_path, e),
         }).collect())
@@ -535,6 +540,7 @@ fn main() {
             get_db_path,
             list_profiles,
             list_sessions,
+            event_page,
             get_session_detail,
             get_file_diff,
             start_flight,

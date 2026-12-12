@@ -145,7 +145,9 @@ cargo build --release -p agentflight-app -p agentflight-cli
 
 - All logs and snapshots remain strictly local in `data/agentflight.db`.
 - Secret patterns are redacted in memory before database persistence; exports contain masked content only.
-- Rollback backups in `data/blobs/` hold the **original, unmasked bytes** of changed files (the same content that was already on disk in your workspace). They are created owner-only on Linux/macOS (`0700`/`0600`); on Windows they inherit the folder ACL, so keep the portable folder inside your user profile. `prune` and session deletion remove unused backups.
+- New rollback backups in `data/blobs/` use AES-256-GCM with a fresh nonce per file and the content hash as authenticated data. Keep `data/backup.key` with your data. Windows protects the default key with DPAPI for the current account. Linux and macOS use a private key file (0600). Someone who can read both the Unix key and backups can decrypt them.
+- For portability across accounts, configure `AGENTFLIGHT_BACKUP_KEY_FILE` **before first use** for both the app and CLI. Point it to a separate, protected file containing exactly 32 cryptographically random bytes. Use the same key for the lifetime of the store. Losing the key prevents restoration. Legacy plaintext backups remain readable after hash verification and are encrypted when stored again. SQLite logs and masked diffs remain unencrypted.
+- Keep the portable folder private. Deleting sessions and running `prune` removes unreferenced backups.
 - The desktop webview runs with a restrictive Content Security Policy.
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
@@ -161,6 +163,8 @@ This project is licensed under the MIT License. See [LICENSE](LICENSE) for detai
 
 ### Recording controls
 
-Place a JSON array of regular expressions in `masking-rules.json` beside the SQLite database. For example, `["ACME-[A-Z0-9]{12}"]` adds an organization-specific mask for new command records, captured output and text diffs. Invalid rules stop recording before the agent starts. Raw rollback backups still contain the original bytes. Output lines larger than 1 MiB are omitted and the recorder logs a warning.
+Place a JSON array of regular expressions in `masking-rules.json` beside the SQLite database. For example, `["ACME-[A-Z0-9]{12}"]` adds an organization-specific mask for new command records, captured output and text diffs. Invalid rules stop wrapped commands before launch and pause new Auto-Watch recordings with a visible warning. Existing recordings keep their original rules. Output lines larger than 1 MiB are omitted and the recorder logs a warning.
 
-Use `agentflight-cli rollback SESSION --dry-run` to inspect conflicts without changing files. Add `--change ID` for a single change. Actual rollback repeats the checks. A filesystem failure during writes can leave a partially restored session; the error lists completed files. If a scan is incomplete, ambiguous creations and deletions are excluded.
+Use `agentflight-cli rollback SESSION --dry-run` to inspect conflicts without changing files. Add `--change ID` for a single change. Actual rollback repeats the checks. Status flags and log entries share one SQLite transaction. During rollback, AgentFlight stages originals beside their targets and reverses completed writes if a later operation fails. A crash, power loss or additional edits during recovery can still require manual recovery from `.agentflight-*.undo` files. If scanning is incomplete or ignore rules change, uncertain creations and deletions are excluded. Kill Switch checks process identity and waits for the observed process tree to exit before rollback.
+
+The desktop log viewer loads 300 entries per page. Search and error filtering run on the whole session before pagination. JSON and Markdown export still include the entire session.

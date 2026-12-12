@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -44,4 +44,5 @@ jobs:
           node-version: 20
       - run: npm ci
       - run: npm run build
+      - run: cargo test --locked -p agentflight-app
       - run: cargo build --locked -p agentflight-app

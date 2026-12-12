@@ -35,6 +35,7 @@ pub struct ActiveAgentInfo {
 pub struct WatcherStatus {
     pub enabled: bool,
     pub active_agents: Vec<ActiveAgentInfo>,
+    pub masking_error: Option<String>,
     pub last_scan_at: Option<String>,
 }
 
@@ -46,6 +47,7 @@ struct TranscriptCursor {
 }
 
 struct TrackedAgent {
+    process_start: u64,
     pid: u32,
     profile: String,
     cwd: PathBuf,
@@ -252,24 +254,31 @@ fn collect_descendants(sys: &System, root_pid: u32) -> Vec<(u32, String, String)
 }
 
 /// Ajanin ve tum alt agacinin surecini sonlandirir (Windows, Linux, macOS).
-fn kill_process_tree(root_pid: u32) {
+fn kill_process_tree(root_pid: u32, expected_start: u64) -> Result<()> {
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);
-    let descendants = collect_descendants(&sys, root_pid);
-    // Once kok: yeni alt surec dogurmasin
-    if let Some(p) = sys.process(Pid::from_u32(root_pid)) {
-        p.kill();
+    let root = Pid::from_u32(root_pid);
+    let Some(process) = sys.process(root) else {
+        return Err(AgentFlightError::InvalidInput("Agent no longer running. Check session before rollback.".into()));
+    };
+    if process.start_time() != expected_start {
+        return Err(AgentFlightError::InvalidInput("Agent identity changed. Rollback stopped.".into()));
     }
-    for (pid, _, _) in &descendants {
-        if let Some(p) = sys.process(Pid::from_u32(*pid)) {
-            p.kill();
+    let mut targets = vec![root];
+    targets.extend(collect_descendants(&sys, root_pid).iter().map(|(id, _, _)| Pid::from_u32(*id)));
+    for pid in &targets {
+        if let Some(p) = sys.process(*pid) {
+            let _ = p.kill();
         }
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(root_pid)]), true);
-        if sys.process(Pid::from_u32(root_pid)).is_none() {
-            break;
+    loop {
+        sys.refresh_processes(ProcessesToUpdate::Some(&targets), true);
+        if targets.iter().all(|pid| sys.process(*pid).is_none()) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(AgentFlightError::InvalidInput("Process tree still running. Rollback stopped.".into()));
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -404,13 +413,15 @@ fn start_tracking(
     name: &str,
     cmdline: &str,
     cwd: &Path,
+    identity: (u64, CustomRules),
 ) -> Option<TrackedAgent> {
     let before = capture_snapshot(cwd, &own_files(db_path), None).ok()?;
     let db = Database::open(db_path).ok()?;
-    let custom = CustomRules::load(&db_path.with_file_name("masking-rules.json")).unwrap_or_default();
+    let (process_start, custom) = identity;
     let session_id = Uuid::new_v4().to_string();
     let started_at = Utc::now().to_rfc3339();
     let mut agent = TrackedAgent {
+        process_start,
         pid,
         profile: profile.to_string(),
         cwd: cwd.to_path_buf(),
@@ -561,7 +572,7 @@ fn finalize_agent(
     for warning in after.warnings() {
         emit(&db, &agent.session_id, "system", &warning, true);
     }
-    let incomplete = agent.before_snapshot.truncated
+    let incomplete = missing > 0 || after.scope_changed || agent.before_snapshot.truncated
         || after.truncated
         || agent.before_snapshot.unreadable + after.unreadable > 0;
     let status = if status == "completed" && incomplete { "incomplete" } else { status };
@@ -618,7 +629,7 @@ impl AutoWatcher {
         let status = Arc::new(Mutex::new(WatcherStatus {
             enabled: initial_enabled,
             active_agents: Vec::new(),
-            last_scan_at: None,
+            masking_error: None, last_scan_at: None,
         }));
         let shared = Arc::new(Mutex::new(Shared::default()));
 
@@ -636,9 +647,10 @@ impl AutoWatcher {
             loop {
                 if enabled_bg.load(Ordering::Relaxed) {
                     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
-                    scan_once(&sys, &db_bg, &shared_bg);
+                    let error = scan_once(&sys, &db_bg, &shared_bg);
                     let mut st = lock(&status_bg);
                     st.enabled = true;
+                    st.masking_error = error;
                     st.last_scan_at = Some(Utc::now().to_rfc3339());
                     st.active_agents = agent_infos(&lock(&shared_bg));
                 } else {
@@ -650,6 +662,7 @@ impl AutoWatcher {
                     }
                     let mut st = lock(&status_bg);
                     st.enabled = false;
+                    st.masking_error = None;
                     st.active_agents.clear();
                 }
                 thread::sleep(Duration::from_secs(3));
@@ -687,7 +700,12 @@ impl AutoWatcher {
             AgentFlightError::NotFound(format!("Bu oturum su an izlenen bir ajan degil: {session_id}"))
         })?;
 
-        kill_process_tree(agent.pid);
+        if let Err(error) = kill_process_tree(agent.pid, agent.process_start) {
+            let mut state = lock(&self.shared);
+            state.killed.remove(&agent.pid);
+            state.tracked.insert(agent.pid, agent);
+            return Err(error);
+        }
         let db = Database::open(&self.db_path)?;
         emit(
             &db,
@@ -704,7 +722,8 @@ impl AutoWatcher {
 }
 
 /// Tek tarama: yeni ajanlari baslat, aktifleri izle, kapananlari sonlandir.
-fn scan_once(sys: &System, db_path: &Path, shared: &Mutex<Shared>) {
+fn scan_once(sys: &System, db_path: &Path, shared: &Mutex<Shared>) -> Option<String> {
+    let rules = CustomRules::load(&db_path.with_file_name("masking-rules.json"));
     let mut seen: HashSet<u32> = HashSet::new();
     let mut candidates = Vec::new();
     {
@@ -729,14 +748,15 @@ fn scan_once(sys: &System, db_path: &Path, shared: &Mutex<Shared>) {
                 continue;
             }
             if let Some(cwd) = p.cwd().filter(|c| is_valid_workspace(c)) {
-                candidates.push((pid, profile, name, cmdline, cwd.to_path_buf()));
+                candidates.push((pid, profile, name, cmdline, cwd.to_path_buf(), p.start_time()));
             }
         }
     }
 
     // Anlik goruntu uzun surebilir: kilidi tutmadan alinir, Kill Switch beklemez
-    for (pid, profile, name, cmdline, cwd) in candidates {
-        if let Some(agent) = start_tracking(db_path, pid, profile, &name, &cmdline, &cwd) {
+    for (pid, profile, name, cmdline, cwd, start) in candidates {
+        let Ok(custom) = &rules else { break };
+        if let Some(agent) = start_tracking(db_path, pid, profile, &name, &cmdline, &cwd, (start, custom.clone())) {
             lock(shared).tracked.insert(pid, agent);
         }
     }
@@ -757,6 +777,7 @@ fn scan_once(sys: &System, db_path: &Path, shared: &Mutex<Shared>) {
     for agent in finished {
         let _ = finalize_agent(db_path, agent, "completed", None);
     }
+    rules.err().map(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -846,7 +867,7 @@ mod tests {
     }
 
     fn tracked_for(db_path: &Path, ws: &Path) -> TrackedAgent {
-        start_tracking(db_path, 999_999, "claude", "claude", "claude -p test", ws).unwrap()
+        start_tracking(db_path, 999_999, "claude", "claude", "claude -p test", ws, (0, CustomRules::default())).unwrap()
     }
 
     #[test]
@@ -870,7 +891,17 @@ mod tests {
     }
 
     #[test]
-    fn kill_switch_records_changes_then_rolls_back_and_status_stays_killed() {
+    fn invalid_custom_rules_block_new_watch_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("masking-rules.json"), r#"["("]"#).unwrap();
+        let state = Mutex::new(Shared::default());
+        let err = scan_once(&System::new(), &dir.path().join("test.db"), &state);
+        assert!(err.unwrap().contains("Invalid masking rule"));
+        assert!(lock(&state).tracked.is_empty());
+    }
+
+    #[test]
+    fn unverified_process_blocks_rollback_and_retains_session() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
@@ -884,7 +915,7 @@ mod tests {
             status: Arc::new(Mutex::new(WatcherStatus {
                 enabled: true,
                 active_agents: Vec::new(),
-                last_scan_at: None,
+                masking_error: None, last_scan_at: None,
             })),
             shared: Arc::new(Mutex::new(Shared::default())),
         };
@@ -894,11 +925,30 @@ mod tests {
         fs::write(ws.join("app.txt"), "ajan bozdu").unwrap();
         fs::write(ws.join("yeni.txt"), "x").unwrap();
 
-        assert_eq!(watcher.kill_and_rollback(&sid, false).unwrap(), 2);
-        assert_eq!(fs::read_to_string(ws.join("app.txt")).unwrap(), "eski");
-        assert!(!ws.join("yeni.txt").exists());
-        let db = Database::open(&db_path).unwrap();
-        assert_eq!(db.get_session(&sid).unwrap().status, "killed");
         assert!(watcher.kill_and_rollback(&sid, false).is_err());
+        assert_eq!(fs::read_to_string(ws.join("app.txt")).unwrap(), "ajan bozdu");
+        assert!(ws.join("yeni.txt").exists());
+        assert_eq!(lock(&watcher.shared).tracked.len(), 1);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut child = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 20"])
+                .creation_flags(0x08000000).spawn().unwrap();
+            let mut sys = System::new();
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+            let mut agent = lock(&watcher.shared).tracked.remove(&999_999).unwrap();
+            agent.pid = child.id();
+            agent.process_start = sys.process(Pid::from_u32(child.id())).unwrap().start_time();
+            lock(&watcher.shared).tracked.insert(agent.pid, agent);
+            let outcome = watcher.kill_and_rollback(&sid, false);
+            let _ = child.kill();
+            child.wait().unwrap();
+            assert_eq!(outcome.unwrap(), 2);
+            assert_eq!(fs::read_to_string(ws.join("app.txt")).unwrap(), "eski");
+            assert!(!ws.join("yeni.txt").exists());
+            assert_eq!(Database::open(&db_path).unwrap().get_session(&sid).unwrap().status, "killed");
+        }
     }
 }

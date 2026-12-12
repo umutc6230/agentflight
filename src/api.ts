@@ -208,6 +208,12 @@ export async function listSessions(limit = 50): Promise<SessionSummary[]> {
   return invoke<SessionSummary[]>("list_sessions", { limit });
 }
 
+export async function getEventPage(sessionId: string, before: [number, number] | null, query: string, errors: boolean): Promise<EventRecord[]> {
+  if (!isTauriRuntime()) return DEMO_DETAIL.events.filter(e => (!errors || e.is_error)
+    && [e.content, e.kind].some(v => v.toLowerCase().includes(query.toLowerCase())));
+  return invoke("event_page", { sessionId, before, query, errors });
+}
+
 export async function getSessionDetail(sessionId: string): Promise<SessionDetail> {
   if (!isTauriRuntime()) return DEMO_DETAIL;
   return invoke<SessionDetail>("get_session_detail", { sessionId });
@@ -360,6 +366,7 @@ export interface ActiveAgentInfo {
 }
 
 export interface WatcherStatus {
+  masking_error?: string | null;
   enabled: boolean;
   active_agents: ActiveAgentInfo[];
   last_scan_at: string | null;
@@ -397,6 +404,6 @@ export async function verifySessionIntegrity(sessionId: string): Promise<ChainVe
   return invoke<ChainVerification>("verify_session_integrity", { sessionId });
 }
 
-export async function previewRollback(sessionId: string, changeId?: number): Promise<string[]> {
-  return isTauriRuntime() ? invoke("preview_rollback", { sessionId, changeId }) : [];
+export async function previewRollback(sessionId: string, force: boolean, changeId?: number): Promise<string[]> {
+  return isTauriRuntime() ? invoke("preview_rollback", { sessionId, changeId, force }) : ["OK  Demo"];
 }

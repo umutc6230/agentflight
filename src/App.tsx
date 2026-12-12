@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertOctagon,
@@ -45,7 +45,7 @@ import {
   quitApp,
   rollbackEntireSession,
   rollbackSingleFile,
-  previewRollback,
+  getEventPage,
   runningFlights,
   saveSettings,
   setWatcherEnabled,
@@ -209,18 +209,6 @@ export default function App() {
     | { mode: "session"; sessionId: string }
     | null
   >(null);
-  const [preview, setPreview] = useState<string[]>([]);
-  useEffect(() => {
-    let active = true;
-    setPreview([]);
-    if (rollbackTarget) {
-      const file = rollbackTarget.mode === "file" ? rollbackTarget.change : null;
-      const id = rollbackTarget.mode === "session" ? rollbackTarget.sessionId : rollbackTarget.change.session_id;
-      previewRollback(id, file?.id).then(rows => { if (active) setPreview(rows); })
-        .catch(err => { if (active) setPreview([String(err)]); });
-    }
-    return () => { active = false; };
-  }, [rollbackTarget]);
   const [toast, setToast] = useState<Toast | null>(null);
   const [running, setRunning] = useState<Set<string>>(new Set());
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -336,8 +324,13 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    if (watcherStatus.masking_error) showToast("error",
+      (resolvedLang === "tr" ? "Auto-Watch yeni kayıtları durdurdu. " : "Auto-Watch paused new recordings. ") + watcherStatus.masking_error);
+  }, [watcherStatus.masking_error, showToast, resolvedLang]);
+
   const detailRequest = useRef(0);
-  const [visibleRows, setVisibleRows] = useState(300);
+
   const loadDetail = useCallback(
     async (sessionId: string) => {
       try {
@@ -363,7 +356,7 @@ export default function App() {
 
   useEffect(() => {
     if (selectedId) {
-      setVisibleRows(300);
+
       loadDetail(selectedId);
     }
   }, [selectedId, loadDetail]);
@@ -383,7 +376,15 @@ export default function App() {
         if (!prev) return prev;
         const seen = new Set(prev.events.map(ev => ev.id));
         const added = batch.filter(ev => ev.session_id === prev.summary.session.id && !seen.has(ev.id));
-        return added.length ? { ...prev, events: [...prev.events, ...added].sort((a, b) => a.seq - b.seq || a.id - b.id) } : prev;
+        return added.length ? {
+          ...prev,
+          summary: {
+            ...prev.summary,
+            event_count: prev.summary.event_count + added.length,
+            error_count: prev.summary.error_count + added.filter(e => e.is_error).length,
+          },
+          events: [...prev.events, ...added].sort((a, b) => a.seq - b.seq || a.id - b.id).slice(-301),
+        } : prev;
       });
     }, 120);
     const offFinished = onFlightFinished((f) => {
@@ -448,11 +449,6 @@ export default function App() {
     (running.has(detail.summary.session.id) || detail.summary.session.status === "running");
   const selectedStatus = selectedIsRunning ? "running" : detail?.summary.session.status ?? "";
 
-  // Calisan oturumun gunlugu en alta kayar
-  useEffect(() => {
-    if (selectedIsRunning) logEndRef.current?.scrollIntoView({ block: "end" });
-  }, [detail?.events.length, selectedIsRunning]);
-
   useEffect(() => {
     if (!selectedFile || selectedFile.is_binary) {
       setDiffLines([]);
@@ -466,22 +462,57 @@ export default function App() {
     return () => { active = false; };
   }, [selectedFile]);
 
-  const filteredEvents = useMemo(() => {
-    if (!detail) return [];
-    const q = searchQuery.trim().toLowerCase();
-    return detail.events.filter((ev) => {
-      if (onlyErrors && !ev.is_error) return false;
-      if (q && !ev.content.toLowerCase().includes(q) && !ev.kind.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [detail, searchQuery, onlyErrors]);
-
-  const errorEvents = useMemo(() => {
-    if (!detail) return [];
-    return detail.events.filter((ev) => ev.is_error);
-  }, [detail]);
+  const query = activeTab === "logs" ? searchQuery.trim() : "";
+  const errors = activeTab === "errors" || (activeTab === "logs" && onlyErrors);
+  const pageKey = JSON.stringify([selectedId, query, errors]);
+  type Cursor = [number, number];
+  const [history, setHistory] = useState<Cursor[]>([]);
+  const [page, setPage] = useState<SessionDetail["events"] | null>(null);
+  const cursor = history[history.length - 1] ?? null;
+  const remote = !!(cursor || query || errors);
+  const latest = detail?.events[detail.events.length - 1]?.id;
+  useEffect(() => { setHistory([]); }, [pageKey]);
+  useEffect(() => {
+    setPage(null);
+    if (!selectedId || !remote) return;
+    let active = true;
+    let pending = false;
+    const fetchPage = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const rows = await getEventPage(selectedId, cursor, query, errors);
+        if (active) setPage(rows);
+      } catch (err) {
+        if (active) showToast("error", String(err));
+      } finally { pending = false; }
+    };
+    const debounce = window.setTimeout(fetchPage, query ? 180 : 0);
+    const poll = selectedIsRunning && !cursor ? window.setInterval(fetchPage, 1500) : undefined;
+    return () => {
+      active = false;
+      window.clearTimeout(debounce);
+      window.clearInterval(poll);
+    };
+  }, [selectedId, cursor, query, errors, remote, selectedIsRunning, showToast, integrityStatus, detail?.summary.session.ended_at]);
+  const rows = remote ? page : detail?.events;
+  const filteredEvents = rows?.slice(-300) ?? [];
+  const errorEvents = filteredEvents.filter(e => e.is_error);
+  const pagination = (
+    <div className="flex gap-3 text-xs text-sky-700 dark:text-sky-300">
+      {rows && rows.length > 300 && <button onClick={() => {
+        const first = filteredEvents[0];
+        setHistory(h => [...h, [first.seq, first.id]]);
+      }}>{t.showEarlier}</button>}
+      {cursor && <button onClick={() => setHistory(h => h.slice(0, -1))}>
+        {resolvedLang === "tr" ? "Daha yeni kayıtlar" : "Newer entries"}
+      </button>}
+      {remote && !page && <span role="status">…</span>}
+    </div>
+  );
+  useEffect(() => {
+    if (selectedIsRunning && !remote) logEndRef.current?.scrollIntoView({ block: "end" });
+  }, [latest, selectedIsRunning, remote]);
 
   const handleToggleExpand = async () => {
     const next = await toggleExpandWindow();
@@ -696,7 +727,7 @@ export default function App() {
                   setWatcherStatus(next);
                   showToast("info", next.enabled ? t.autoWatchOn : t.autoWatchOff);
                 }}
-                title={t.autoWatchHint}
+                title={watcherStatus.masking_error ?? t.autoWatchHint}
                 aria-pressed={watcherStatus.enabled}
                 className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
                   watcherStatus.enabled
@@ -715,7 +746,7 @@ export default function App() {
                       : "bg-slate-400"
                   }`}
                 />
-                {watcherStatus.enabled
+                {watcherStatus.masking_error ? (resolvedLang === "tr" ? "Kural hatası" : "Rule error") : watcherStatus.enabled
                   ? watcherStatus.active_agents.length > 0
                     ? `Auto: ${watcherStatus.active_agents.length} ${t.autoActive}`
                     : `Auto-Watch`
@@ -950,7 +981,7 @@ export default function App() {
                       }`}
                     >
                       <Terminal className="h-3 w-3" />
-                      {t.tabLogs} ({detail.events.length})
+                      {t.tabLogs} ({detail.summary.event_count})
                     </button>
                     <button
                       onClick={() => setActiveTab("diff")}
@@ -972,7 +1003,7 @@ export default function App() {
                       }`}
                     >
                       <AlertOctagon className="h-3 w-3" />
-                      {t.tabErrors} ({errorEvents.length})
+                      {t.tabErrors} ({detail.summary.error_count})
                     </button>
                   </div>
                 </div>
@@ -1004,8 +1035,8 @@ export default function App() {
                       </div>
 
                       <div className="flex-1 overflow-y-auto p-2.5 font-mono text-[11px] space-y-1">
-                        {filteredEvents.length > visibleRows && <button onClick={() => setVisibleRows(n => n + 300)}>{t.showEarlier} ({filteredEvents.length - visibleRows})</button>}
-                        {filteredEvents.slice(-visibleRows).map((ev) => (
+                        {pagination}
+                        {filteredEvents.map((ev) => (
                           <div
                             key={ev.id}
                             className={`flex items-start gap-2 rounded-lg px-2 py-1.5 ${
@@ -1159,7 +1190,8 @@ export default function App() {
 
                   {activeTab === "errors" && (
                     <div className="h-full overflow-y-auto p-3.5">
-                      {errorEvents.length === 0 ? (
+                      {pagination}
+                      {page && errorEvents.length === 0 ? (
                         <div className="flex h-full flex-col items-center justify-center text-center text-slate-500 dark:text-slate-400">
                           <CheckCircle2 className="mb-2 h-7 w-7 text-emerald-500/80" />
                           <p className="text-xs font-medium text-slate-700 dark:text-slate-200">
@@ -1243,7 +1275,9 @@ export default function App() {
             ? `${t.rollbackFileTitle}: ${rollbackTarget.change.rel_path}`
             : t.rollbackSessionTitle
         }
-        description={[rollbackTarget.mode === "file" ? t.rollbackFileDesc : t.rollbackSessionDesc, ...preview].join("\n")}
+        description={rollbackTarget.mode === "file" ? t.rollbackFileDesc : t.rollbackSessionDesc}
+        sessionId={rollbackTarget.mode === "file" ? rollbackTarget.change.session_id : rollbackTarget.sessionId}
+        changeId={rollbackTarget.mode === "file" ? rollbackTarget.change.id : undefined}
         busy={busyAction}
         onClose={() => setRollbackTarget(null)}
         onConfirm={handleConfirmRollback}

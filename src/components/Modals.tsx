@@ -26,7 +26,7 @@ import type {
   WatchStartup,
 } from "../i18n";
 import { getDict } from "../i18n";
-import { openExternalUrl } from "../api";
+import { openExternalUrl, previewRollback } from "../api";
 
 interface NewFlightModalProps {
   open: boolean;
@@ -190,6 +190,8 @@ export const NewFlightModal: React.FC<NewFlightModalProps> = ({
 };
 
 interface ConfirmRollbackModalProps {
+  sessionId: string;
+  changeId?: number;
   open: boolean;
   lang: ResolvedLanguage;
   title: string;
@@ -200,6 +202,7 @@ interface ConfirmRollbackModalProps {
 }
 
 export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
+  sessionId, changeId,
   open,
   lang,
   title,
@@ -211,10 +214,22 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
   // Cagiran taraf modali kapaninca DOM'dan kaldirir; her acilis "zorla"=false ile baslar
   const t = getDict(lang);
   const [force, setForce] = useState(false);
+  const [preview, setPreview] = useState<string[] | null>(null);
+  React.useEffect(() => {
+    let active = true;
+    setPreview(null);
+    previewRollback(sessionId, force, changeId)
+      .then(rows => { if (active) setPreview(rows); })
+      .catch(error => { if (active) setPreview(["! " + String(error)]); });
+    return () => { active = false; };
+  }, [sessionId, changeId, force]);
+  const ready = !!preview?.length && preview.every(row => row.startsWith("OK  "));
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-3">
+    <div role="dialog" aria-modal="true" aria-label={title} onKeyDown={e => {
+      if (e.key === "Escape" && !busy) onClose();
+    }} className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-3">
       <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f1623] p-4 shadow-2xl">
         <div className="flex items-start gap-3">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400">
@@ -223,7 +238,7 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
           <div className="flex-1">
             <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">{title}</h3>
             <p className="max-h-44 overflow-auto whitespace-pre-line mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-              {description}
+              {description}{"\n"}<span aria-live="polite">{preview === null ? "…" : preview.join("\n") || (lang === "tr" ? "Geri alınacak değişiklik yok" : "No changes to restore")}</span>
             </p>
           </div>
         </div>
@@ -237,7 +252,7 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
           <input
             type="checkbox"
             checked={force}
-            onChange={(e) => setForce(e.target.checked)}
+            disabled={busy} onChange={(e) => { setPreview(null); setForce(e.target.checked); }}
             className="h-3.5 w-3.5 rounded accent-amber-500"
           />
           {t.forceRollback}
@@ -245,7 +260,7 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
 
         <div className="mt-4 flex justify-end gap-2">
           <button
-            onClick={onClose}
+            autoFocus onClick={onClose}
             disabled={busy}
             className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
@@ -253,11 +268,11 @@ export const ConfirmRollbackModal: React.FC<ConfirmRollbackModalProps> = ({
           </button>
           <button
             onClick={() => onConfirm(force)}
-            disabled={busy}
+            disabled={busy || !ready}
             className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            {busy ? t.rollingBack : t.safeRollbackBtn}
+            {busy ? t.rollingBack : force ? (lang === "tr" ? "Zorla geri al" : "Force rollback") : t.safeRollbackBtn}
           </button>
         </div>
       </div>
@@ -498,7 +513,6 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
           <button
             onClick={onConfirm}
             disabled={busy}
-            autoFocus
             className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
           >
             <Trash2 className="h-3.5 w-3.5" />

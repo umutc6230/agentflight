@@ -7,7 +7,7 @@ pub struct MaskResult {
     pub count: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CustomRules(Vec<Regex>);
 
 impl CustomRules {

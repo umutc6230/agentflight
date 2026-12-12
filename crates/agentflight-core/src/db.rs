@@ -133,7 +133,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -147,6 +147,18 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn event_from_row(row: &Row) -> rusqlite::Result<EventRecord> {
+            Ok(EventRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                seq: row.get(2)?,
+                timestamp: row.get(3)?,
+                kind: row.get(4)?,
+                content: row.get(5)?,
+                is_error: row.get::<_, i32>(6)? != 0,
+            })
 }
 
 impl Database {
@@ -183,6 +195,9 @@ impl Database {
     }
 
     fn init_schema(&self) -> Result<()> {
+        self.conn.create_scalar_function("af_lower", 1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()))?;
         // GUI ve CLI ayni dosyaya ayni anda yazabilir: kilitte hemen hata vermek yerine bekle
         self.conn.busy_timeout(std::time::Duration::from_secs(10))?;
         self.conn.execute_batch(
@@ -493,11 +508,26 @@ impl Database {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn mark_file_change_rolled_back(&self, change_id: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE file_changes SET rolled_back = 1 WHERE id = ?1",
-            params![change_id],
-        )?;
+    pub(crate) fn scope_uncertain(&self, session: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_changes WHERE session_id=?1 AND
+             (rel_path='.gitignore' OR rel_path LIKE '%/.gitignore'))",
+            [session], |row| row.get(0))?)
+    }
+
+    // Keep status flags and audit events in one transaction, including on commit failure.
+    pub(crate) fn commit_rollback(&self, changes: &[&FileChangeRecord], apply: impl FnOnce() -> Result<()>) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        for change in changes {
+            if tx.execute("UPDATE file_changes SET rolled_back=1 WHERE id=?1 AND rolled_back=0", [change.id])? != 1 {
+                return Err(AgentFlightError::RollbackConflict("Session changed, refresh before retrying".into()));
+            }
+            self.append_event(&change.session_id, self.next_event_seq(&change.session_id)?,
+                &Utc::now().to_rfc3339(), "system",
+                &format!("Guvenli geri alma tamamlandi: {}", change.rel_path), false)?;
+        }
+        apply()?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -537,18 +567,23 @@ impl Database {
             "SELECT id, session_id, seq, timestamp, kind, content, is_error
              FROM events WHERE session_id = ?1 ORDER BY seq ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok(EventRecord {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                seq: row.get(2)?,
-                timestamp: row.get(3)?,
-                kind: row.get(4)?,
-                content: row.get(5)?,
-                is_error: row.get::<_, i32>(6)? != 0,
-            })
-        })?;
+        let rows = stmt.query_map(params![session_id], event_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn event_page(&self, session: &str, before: Option<(i64, i64)>, query: &str, errors: bool) -> Result<Vec<EventRecord>> {
+        let (seq, id) = before.unwrap_or((i64::MAX, i64::MAX));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, seq, timestamp, kind, content, is_error
+             FROM events WHERE session_id=?1 AND (seq,id)<(?2,?3)
+             AND (?4=0 OR is_error=1)
+             AND (?5='' OR instr(af_lower(content),?5)>0 OR instr(af_lower(kind),?5)>0)
+             ORDER BY seq DESC,id DESC LIMIT 301",
+        )?;
+        let rows = stmt.query_map(params![session, seq, id, errors, query.trim().to_lowercase()], event_from_row)?;
+        let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        page.reverse();
+        Ok(page)
     }
 
     pub fn list_file_changes(&self, session_id: &str) -> Result<Vec<FileChangeRecord>> {
@@ -645,20 +680,28 @@ impl Database {
             return Ok(false);
         };
         if path.is_file() {
-            return Ok(true);
+            let existing = fs::read(&path)?;
+            if existing != bytes {
+                return Ok(self.read_blob(hash)?.as_deref() == Some(bytes));
+            }
         }
         if let Some(parent) = path.parent() {
             create_private_dir(parent)?;
         }
         let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        write_private_file(&tmp, bytes)?;
+        let data = path.ancestors().nth(3).expect("blob data directory");
+        let sealed = crate::backup::seal(data, hash, bytes)?;
+        write_private_file(&tmp, &sealed)?;
         fs::rename(&tmp, &path)?;
         Ok(true)
     }
 
     pub fn read_blob(&self, hash: &str) -> Result<Option<Vec<u8>>> {
         match self.blob_path(hash) {
-            Some(p) if p.is_file() => Ok(Some(fs::read(p)?)),
+            Some(p) if p.is_file() => {
+                let data = p.ancestors().nth(3).expect("blob data directory");
+                crate::backup::open(data, hash, fs::read(&p)?).map(Some)
+            },
             _ => Ok(None),
         }
     }
@@ -707,6 +750,20 @@ mod tests {
             status: status.into(),
             masked_secret_count: 0,
         }
+    }
+
+    #[test]
+    fn paged_events_filter_before_limiting_and_use_stable_cursor() {
+        let db = Database::open_in_memory().unwrap();
+        db.create_session(&session("s", "now", "completed")).unwrap();
+        for i in 0..310 {
+            db.append_event("s", i, "now", "stdout", if i < 2 { "Örnek" } else { "x" }, i == 1).unwrap();
+        }
+        let page = db.event_page("s", None, "", false).unwrap();
+        assert_eq!(page.len(), 301);
+        let older = db.event_page("s", Some((page[1].seq, page[1].id)), "", false).unwrap();
+        assert_eq!(older.len(), 10);
+        assert_eq!(db.event_page("s", None, "örnek", true).unwrap()[0].seq, 1);
     }
 
     #[test]
@@ -783,6 +840,12 @@ mod tests {
         let h = "a".repeat(64);
         assert!(db.store_blob(&h, b"ham").unwrap());
         assert_eq!(db.read_blob(&h).unwrap().as_deref(), Some(&b"ham"[..]));
+        let path = db.blob_path(&h).unwrap();
+        let mut stored = fs::read(&path).unwrap();
+        assert_ne!(stored, b"ham");
+        *stored.last_mut().unwrap() ^= 1;
+        fs::write(path, stored).unwrap();
+        assert!(db.read_blob(&h).is_err());
         assert_eq!(db.gc_blobs().unwrap(), 1);
         assert!(!db.has_blob(&h));
     }

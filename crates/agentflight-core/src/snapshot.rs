@@ -65,11 +65,16 @@ pub struct Snapshot {
     /// Dosya siniri asildi ve tarama yarim kaldi
     pub truncated: bool,
     pub unreadable: usize,
+    pub rules: BTreeMap<PathBuf, String>,
+    pub scope_changed: bool,
 }
 
 impl Snapshot {
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.scope_changed {
+            out.push("Ignore rules changed. Uncertain creations and deletions excluded from rollback.".into());
+        }
         if self.unreadable > 0 {
             out.push(format!("{} entries could not be scanned; uncertain creations/deletions excluded.", self.unreadable));
         }
@@ -114,6 +119,17 @@ fn hash_file_streaming(path: &Path) -> std::io::Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex(&hasher.finalize()))
+}
+
+fn record_rules(snap: &mut Snapshot, path: PathBuf) {
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => match hash_file_streaming(&path) {
+            Ok(hash) => { snap.rules.insert(path, hash); }
+            Err(_) => snap.unreadable += 1,
+        },
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => (),
+        _ => snap.unreadable += 1,
+    }
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
@@ -166,6 +182,11 @@ pub fn capture_snapshot(
     }
     let excluded = excluded_rel_paths(root, exclude);
 
+    // A change in visibility is not proof of creation or deletion.
+    for ancestor in root.ancestors() {
+        record_rules(&mut snap, ancestor.join(".gitignore"));
+        record_rules(&mut snap, ancestor.join(".git/info/exclude"));
+    }
     let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
@@ -190,6 +211,10 @@ pub fn capture_snapshot(
         let Some(ft) = entry.file_type() else { snap.unreadable += 1; continue };
         let path = entry.path();
         if ft.is_dir() {
+            if path != root {
+                record_rules(&mut snap, path.join(".gitignore"));
+                record_rules(&mut snap, path.join(".git/info/exclude"));
+            }
             // .gitignore'da olsa bile .env* dosyalarini ekle
             if let Ok(rd) = fs::read_dir(path) {
                 for item in rd {
@@ -248,6 +273,7 @@ pub fn capture_snapshot(
         snap.files.insert(rel, snapshot);
     }
 
+    snap.scope_changed = baseline.is_some_and(|b| b.rules != snap.rules);
     Ok(snap)
 }
 
@@ -291,7 +317,7 @@ pub fn compute_file_changes(
 
     for (rel_path, a) in &after.files {
         match before.files.get(rel_path) {
-            None if !before.truncated && before.unreadable == 0 => {
+            None if before.rules == after.rules && !before.truncated && before.unreadable == 0 => {
                 let (after_content, count) = masked_text(a);
                 total_masked += count;
                 changes.push(FileChangeRecord {
@@ -323,7 +349,7 @@ pub fn compute_file_changes(
     }
 
     for (rel_path, b) in &before.files {
-        if !after.truncated && after.unreadable == 0 && !after.files.contains_key(rel_path) {
+        if before.rules == after.rules && !after.truncated && after.unreadable == 0 && !after.files.contains_key(rel_path) {
             let (before_content, count) = masked_text(b);
             total_masked += count;
             changes.push(FileChangeRecord {
@@ -402,25 +428,6 @@ pub fn preview_rollback(db: &Database, change: &FileChangeRecord, force: bool) -
     plan_rollback(db, change, force).map(|_| ())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = parent.join(format!(".{name}.agentflight-{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&tmp, bytes)?;
-    if let Ok(meta) = fs::metadata(path) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
-}
-
 enum RollbackAction {
     Noop,
     Remove(PathBuf),
@@ -437,6 +444,9 @@ fn conflict(msg: String) -> AgentFlightError {
 fn plan_rollback(db: &Database, change: &FileChangeRecord, force: bool) -> Result<RollbackAction> {
     if change.rolled_back {
         return Ok(RollbackAction::Noop);
+    }
+    if matches!(change.change_type.as_str(), "created" | "deleted") && db.scope_uncertain(&change.session_id)? {
+        return Err(conflict("Ignore rules changed. Cannot verify file origin.".into()));
     }
     let session = db.get_session(&change.session_id)?;
     let target = safe_join(Path::new(&session.cwd), &change.rel_path)?;
@@ -508,23 +518,120 @@ fn plan_rollback(db: &Database, change: &FileChangeRecord, force: bool) -> Resul
     }
 }
 
-fn apply_rollback(db: &Database, change: &FileChangeRecord, action: RollbackAction) -> Result<()> {
-    let session = db.get_session(&change.session_id)?;
-    let root = Path::new(&session.cwd);
-    validate_target(root, &safe_join(root, &change.rel_path)?)?;
-    match action {
-        RollbackAction::Noop => {}
-        RollbackAction::Remove(p) => fs::remove_file(p)?,
-        RollbackAction::Write(p, bytes) => atomic_write(&p, &bytes)?,
+struct Undo {
+    target: PathBuf,
+    original: Option<PathBuf>,
+    installed: Option<String>,
+}
+
+impl Undo {
+    fn revert(&self, root: &Path) -> Result<()> {
+        validate_target(root, &self.target)?;
+        if let Some(expected) = &self.installed {
+            if hash_file_streaming(&self.target)? != *expected {
+                return Err(conflict("Concurrent edit detected".into()));
+            }
+            fs::remove_file(&self.target)?;
+        }
+        if let Some(original) = &self.original {
+            if self.target.try_exists()? {
+                return Err(conflict("Destination occupied".into()));
+            }
+            fs::rename(original, &self.target)?;
+        }
+        Ok(())
     }
-    db.mark_file_change_rolled_back(change.id)?;
-    db.append_event_next(
-        &change.session_id,
-        &Utc::now().to_rfc3339(),
-        "system",
-        &format!("Guvenli geri alma tamamlandi: {}", change.rel_path),
-        false,
-    )?;
+}
+
+fn apply_batch(db: &Database, plans: Vec<(&FileChangeRecord, RollbackAction)>, force: bool) -> Result<()> {
+    let Some((first, _)) = plans.first() else { return Ok(()) };
+    let root = PathBuf::from(db.get_session(&first.session_id)?.cwd);
+    let changes: Vec<_> = plans.iter().map(|(c, _)| *c).collect();
+    let mut undo = Vec::new();
+    let result = db.commit_rollback(&changes, || {
+        for (change, action) in plans {
+            let (path, replacement) = match action {
+                RollbackAction::Noop => continue,
+                RollbackAction::Remove(p) => (p, None),
+                RollbackAction::Write(p, bytes) => (p, Some(bytes)),
+            };
+            validate_target(&root, &path)?;
+            let parent = path.parent().ok_or_else(|| conflict("Missing parent".into()))?;
+            fs::create_dir_all(parent)?;
+            validate_target(&root, &path)?;
+            let original = if path.try_exists()? {
+                if !force && change.change_type == "deleted" {
+                    return Err(conflict(format!("{} reappeared", change.rel_path)));
+                }
+                let saved = parent.join(format!(".agentflight-{}.undo", uuid::Uuid::new_v4()));
+                fs::rename(&path, &saved)?;
+                Some(saved)
+            } else {
+                if !force && change.change_type != "deleted" {
+                    return Err(conflict(format!("{} disappeared", change.rel_path)));
+                }
+                None
+            };
+            undo.push(Undo { target: path.clone(), original, installed: None });
+            let entry = undo.last_mut().expect("just inserted");
+            if let Some(saved) = &entry.original {
+                validate_target(&root, saved)?;
+                if !force && Some(hash_file_streaming(saved)?) != change.after_hash {
+                    return Err(conflict(format!("{} changed during rollback", change.rel_path)));
+                }
+            }
+            if let Some(bytes) = replacement {
+                let tmp = parent.join(format!(".agentflight-{}.tmp", uuid::Uuid::new_v4()));
+                let install = (|| -> Result<()> {
+                    crate::db::write_private_file(&tmp, &bytes)?;
+                    if let Some(saved) = &entry.original {
+                        fs::set_permissions(&tmp, fs::metadata(saved)?.permissions())?;
+                    }
+                    // Publish without overwriting an intervening edit.
+                    if fs::hard_link(&tmp, &path).is_err() {
+                        // FAT/exFAT do not support hard links. Keep create-new semantics.
+                        use std::io::Write;
+                        let mut options = fs::OpenOptions::new();
+                        options.create_new(true).write(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            options.mode(0o600);
+                        }
+                        let mut output = options.open(&path)?;
+                        if let Err(error) = output.write_all(&bytes).and_then(|_| output.sync_all()) {
+                            drop(output);
+                            fs::remove_file(&path)?;
+                            return Err(error.into());
+                        }
+                    }
+                    entry.installed = Some(sha256_hex(&bytes));
+                    Ok(())
+                })();
+                let cleanup = fs::remove_file(&tmp);
+                install?;
+                cleanup?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        let mut failures = Vec::new();
+        for entry in undo.iter().rev() {
+            if let Err(e) = entry.revert(&root) {
+                failures.push(format!("{} ({:?}): {e}", entry.target.display(), entry.original));
+            }
+        }
+        if failures.is_empty() { return Err(error); }
+        return Err(conflict(format!("{error}. Manual recovery required: {}", failures.join(", "))));
+    }
+    let mut leftovers = Vec::new();
+    for path in undo.into_iter().filter_map(|u| u.original) {
+        if fs::remove_file(&path).is_err() { leftovers.push(path.display().to_string()); }
+    }
+    if !leftovers.is_empty() {
+        return Err(conflict(format!("Rollback committed. Remove temporary originals: {}", leftovers.join(", "))));
+    }
     Ok(())
 }
 
@@ -535,7 +642,7 @@ pub fn rollback_file_change(db: &Database, change_id: i64, force: bool) -> Resul
         return Ok(change);
     }
     let action = plan_rollback(db, &change, force)?;
-    apply_rollback(db, &change, action)?;
+    apply_batch(db, vec![(&change, action)], force)?;
     db.get_file_change(change.id)
 }
 
@@ -564,19 +671,8 @@ pub fn rollback_session(db: &Database, session_id: &str, force: bool) -> Result<
         )));
     }
 
-    let mut done = Vec::new();
-    for (ch, action) in plans {
-        if let Err(e) = apply_rollback(db, ch, action) {
-            return Err(conflict(format!(
-                "{} yazilirken hata: {}. Geri alinanlar: [{}]",
-                ch.rel_path,
-                e,
-                done.join(", ")
-            )));
-        }
-        done.push(ch.rel_path.clone());
-    }
-    Ok(done.len())
+    apply_batch(db, plans, force)?;
+    Ok(pending.len())
 }
 
 #[cfg(test)]
@@ -592,6 +688,52 @@ mod tests {
         assert!(safe_join(root, "").is_err());
         assert!(safe_join(root, "surum..notlari.md").is_ok());
         assert!(safe_join(root, "src/main.rs").is_ok());
+    }
+
+    #[test]
+    fn late_conflict_restores_files_flags_and_audit_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        fs::create_dir(&root).unwrap();
+        let db = Database::open(&dir.path().join("db")).unwrap();
+        db.create_session(&crate::SessionRecord {
+            id: "test".into(), agent_profile: "cli".into(), command: "run".into(),
+            cwd: root.to_string_lossy().into_owned(), started_at: "now".into(),
+            ended_at: None, exit_code: None, status: "completed".into(), masked_secret_count: 0,
+        }).unwrap();
+        fs::write(root.join("a"), "before").unwrap();
+        let before = capture_snapshot(&root, &[], None).unwrap();
+        for name in ["a", "b"] { fs::write(root.join(name), "after").unwrap(); }
+        let after = capture_snapshot(&root, &[], Some(&before)).unwrap();
+        let changes = compute_file_changes("test", &before, &after).0;
+        store_backups(&db, &before, &changes);
+        for change in changes { db.insert_file_change(&change).unwrap(); }
+        let changes = db.list_file_changes("test").unwrap();
+        let plans = changes.iter().map(|c| (c, plan_rollback(&db, c, false).unwrap())).collect();
+        fs::write(root.join("b"), "concurrent edit").unwrap();
+        assert!(apply_batch(&db, plans, false).is_err());
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "after");
+        assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "concurrent edit");
+        assert!(db.list_file_changes("test").unwrap().iter().all(|c| !c.rolled_back));
+        assert!(db.list_events("test").unwrap().is_empty());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn visibility_change_is_never_creation_or_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("existing.txt"), "original").unwrap();
+        fs::write(root.join(".gitignore"), "existing.txt").unwrap();
+        let before = capture_snapshot(root, &[], None).unwrap();
+        fs::write(root.join(".gitignore"), "").unwrap();
+        let after = capture_snapshot(root, &[], Some(&before)).unwrap();
+        assert!(after.scope_changed);
+        for (a, b) in [(&before, &after), (&after, &before)] {
+            let changes = compute_file_changes("test", a, b).0;
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].rel_path, ".gitignore");
+        }
     }
 
     #[test]

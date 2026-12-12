@@ -85,9 +85,9 @@ const TR = {
   rollbackFileDesc: "Bu dosya oturum baslamadan onceki haline dondurulecek.",
   rollbackSessionDesc: "Bu oturumdaki tum dosya degisiklikleri onceki haline dondurulecek.",
   rollbackSafeInfo:
-    "Geri alma ham yedekten birebir yapilir; maskeli icerik asla dosyaya yazilmaz. Sorunlu tek bir dosya bile varsa hicbir dosyaya dokunulmaz.",
-  forceRollback: "Dosya oturumdan sonra degistiyse bile uzerine yaz",
-  safeRollbackBtn: "Guvenle Geri Al",
+    "Önce tüm dosyalar kontrol edilir. Geri alma sırasında hata olursa önceki değişiklikler geri çevrilir. Maskeli metin dosyaya yazılmaz.",
+  forceRollback: "Oturumdan sonraki değişiklikleri silmeye izin ver",
+  safeRollbackBtn: "Geri al",
   rollingBack: "Geri Aliniyor...",
   aboutTitle: "AgentFlight Hakkinda",
   aboutDesc:
@@ -157,7 +157,7 @@ const TR = {
   chainBroken: "Zincir bozuk",
   chainOkTitle: "Olay kayitlari SHA-256 zinciriyle tutarli; kayit silinmesi/bozulmasi gorulmedi",
   chainBrokenTitle: "Olay zinciri bu kayitta kopuyor; kayit degismis ya da silinmis olabilir",
-  showEarlier: "Onceki kayitlari goster",
+  showEarlier: "Önceki kayıtlar",
   deletePermanent: "Kalici Olarak Sil",
 };
 
@@ -211,7 +211,7 @@ const EN: typeof TR = {
   rollbackFileDesc: "This file will be restored to its pre-session state.",
   rollbackSessionDesc: "All file changes in this session will be restored.",
   rollbackSafeInfo:
-    "Rollback restores exact bytes from the raw backup; masked content is never written to disk. If even one file cannot be restored, no file is touched.",
+    "All files are checked first. If a write fails, AgentFlight attempts to undo earlier writes. Masked text is never restored.",
   forceRollback: "Overwrite even if the file changed after the session",
   safeRollbackBtn: "Safe Rollback",
   rollingBack: "Rolling back...",

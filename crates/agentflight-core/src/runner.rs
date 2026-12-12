@@ -247,6 +247,7 @@ pub(crate) fn own_files(db_path: &Path) -> Vec<PathBuf> {
         .collect();
     if let Some(parent) = db_path.parent() {
         out.push(parent.join("blobs"));
+        out.push(crate::backup::key_path(parent));
     }
     out
 }
@@ -470,7 +471,7 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
 
     let after = capture_snapshot(&cwd, &exclude, Some(&before))?;
     for warning in after.warnings() { writer.emit("system", &warning, true); }
-    let incomplete_scan = before.truncated || after.truncated || before.unreadable + after.unreadable > 0;
+    let mut incomplete_scan = after.scope_changed || before.truncated || after.truncated || before.unreadable + after.unreadable > 0;
     let (mut file_changes, mut diff_masked) = compute_file_changes(&session_id, &before, &after);
     diff_masked += writer.custom.apply_to_changes(&mut file_changes);
     let total_masked = masked_counter.load(Ordering::Relaxed) + diff_masked;
@@ -487,6 +488,7 @@ pub fn run_wrapped_command(db_path: &Path, opts: RunOptions) -> Result<RunResult
         }
         // Kayitlar once yazilir ki eszamanli bir temizlik (gc) yeni yedekleri silmesin
         let missing = store_backups(&db, &before, &file_changes);
+        incomplete_scan |= missing > 0;
         drop(db);
         for fc in &file_changes {
             writer.emit(

@@ -1,3 +1,4 @@
+mod backup;
 pub mod cmdline;
 pub mod db;
 pub mod decode;
