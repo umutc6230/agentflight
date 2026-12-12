@@ -698,7 +698,7 @@ mod tests {
         let db = Database::open(&dir.path().join("db")).unwrap();
         db.create_session(&crate::SessionRecord {
             id: "test".into(), agent_profile: "cli".into(), command: "run".into(),
-            cwd: root.to_string_lossy().into_owned(), started_at: "now".into(),
+            cwd: root.canonicalize().unwrap().to_string_lossy().into_owned(), started_at: "now".into(),
             ended_at: None, exit_code: None, status: "completed".into(), masked_secret_count: 0,
         }).unwrap();
         fs::write(root.join("a"), "before").unwrap();

@@ -415,6 +415,12 @@ fn start_tracking(
     cwd: &Path,
     identity: (u64, CustomRules),
 ) -> Option<TrackedAgent> {
+    // macOS temporary workspaces often start under /var -> /private/var.
+    // Resolve once at capture time, never reinterpret a link during rollback.
+    #[cfg(unix)]
+    let resolved = fs::canonicalize(cwd).ok()?;
+    #[cfg(unix)]
+    let cwd = resolved.as_path();
     let before = capture_snapshot(cwd, &own_files(db_path), None).ok()?;
     let db = Database::open(db_path).ok()?;
     let (process_start, custom) = identity;
